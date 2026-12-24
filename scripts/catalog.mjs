@@ -136,18 +136,11 @@ function validateResources(definition) {
   indexByName(databases, 'databases', workloads);
   requiredInput(definition.project, 'project', 'project');
 
-  const placements = new Set();
-  function placement(node, field) {
-    requiredInput(node, 'app-node', field);
-    if (placements.has(node)) throw new Error(`${field}: each workload needs its own App Node input`);
-    placements.add(node);
-  }
-
   const hostnames = new Set();
   for (const [i, app] of definition.apps.entries()) {
     const path = `apps.${i}`;
     if (app.displayName) requiredInput(app.displayName, 'string', `${path}.displayName`);
-    placement(app.node, `${path}.node`);
+    requiredInput(app.node, 'app-node', `${path}.node`);
     indexByName(app.volumes ?? [], `${path}.volumes`);
     const mounts = new Set();
     for (const [j, volume] of (app.volumes ?? []).entries()) {
@@ -202,7 +195,7 @@ function validateResources(definition) {
     }
   }
   for (const [i, database] of databases.entries()) {
-    placement(database.node, `databases.${i}.node`);
+    requiredInput(database.node, 'app-node', `databases.${i}.node`);
     requiredInput(database.passwordInput, 'secret', `databases.${i}.passwordInput`);
   }
   return inputs;

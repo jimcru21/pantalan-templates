@@ -8,6 +8,7 @@ import { parse, stringify } from 'yaml';
 
 const fixture = new URL('./fixtures/templates/', import.meta.url);
 const multiResource = new URL('./fixtures/multi-resource/templates/', import.meta.url);
+const sharedPlacement = new URL('./fixtures/shared-placement/templates/', import.meta.url);
 const cwd = new URL('../', import.meta.url);
 
 function setup(t, source = fixture) {
@@ -28,6 +29,20 @@ function run(command, ...args) {
 function succeeds(result) {
   assert.equal(result.status, 0, result.stderr);
 }
+
+test('publishes Apps and a Database using one required App Node input', (t) => {
+  const { templates, output } = setup(t, sharedPlacement);
+  succeeds(run('validate', '--templates', templates));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const { definition } = JSON.parse(readFileSync(output, 'utf8')).templates[0];
+  const { inputs, apps, databases } = definition;
+  assert.deepEqual(inputs.filter(({ type }) => type === 'app-node'), [
+    { name: 'shared-node', type: 'app-node', required: true },
+  ]);
+  assert.deepEqual([...apps, ...databases].map(({ name, node }) => [name, node]), [
+    ['web', 'shared-node'], ['worker', 'shared-node'], ['queue', 'shared-node'],
+  ]);
+});
 
 test('publishes separately placed Apps and Databases with App-owned Domains and Volumes', (t) => {
   const { templates, output } = setup(t, multiResource);
@@ -248,9 +263,6 @@ test('rejects invalid multi-resource blueprints without replacing the good Catal
     ['project', (draft) => { draft.project = { node: 'web-node' }; }],
     ['apps.1.node', ({ apps }) => { delete apps[1].node; }],
     ['databases.1.node', ({ databases }) => { delete databases[1].node; }],
-    ['apps.1.node', ({ apps }) => { apps[1].node = 'web-node'; }],
-    ['databases.0.node', ({ databases }) => { databases[0].node = 'worker-node'; }],
-    ['databases.1.node', ({ databases }) => { databases[1].node = 'sql-node'; }],
     ['apps.1.node', ({ apps }) => { apps[1].node = 'missing'; }],
     ['databases.0.node', ({ databases }) => { databases[0].node = 'workspace'; }],
     ['databases.0.node', ({ inputs }) => { inputs[3].required = false; }],
