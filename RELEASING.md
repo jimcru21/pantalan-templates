@@ -99,7 +99,7 @@ Only after all checks pass, atomically replace the cached Catalog with the verif
 
 ## Rehearse locally
 
-From the repository root, run `npm ci` and then:
+From the repository root, run `npm ci` and `npm test`. CI runs the same tests. To run just the release rehearsal:
 
 ```sh
 node --test test/release.test.mjs

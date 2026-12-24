@@ -3,7 +3,7 @@
   "title": "Pantalan Template v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "slug", "revision", "applicationVersion", "name", "category", "description", "icon", "guide", "upstream", "apps"],
+  "required": ["schemaVersion", "slug", "revision", "applicationVersion", "name", "category", "description", "icon", "guide", "upstream", "project", "apps"],
   "properties": {
     "schemaVersion": { "const": 1 },
     "slug": { "$ref": "#/$defs/slug" },
@@ -60,17 +60,52 @@
     "database": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "engine", "node"],
+      "required": ["name", "engine", "node", "version", "passwordInput"],
       "properties": {
-        "name": { "$ref": "#/$defs/slug" },
+        "name": { "type": "string", "$ref": "#/$defs/slug", "maxLength": 63 },
         "engine": { "enum": ["postgresql", "mariadb", "redis"] },
-        "node": { "$ref": "#/$defs/slug" }
-      }
+        "node": { "$ref": "#/$defs/slug" },
+        "version": { "type": "string" },
+        "passwordInput": { "$ref": "#/$defs/slug" },
+        "username": { "$ref": "#/$defs/databaseIdentifier" },
+        "databaseName": { "$ref": "#/$defs/databaseIdentifier" },
+        "persistence": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["engine"], "properties": { "engine": { "enum": ["postgresql", "mariadb"] } } },
+          "then": { "required": ["username", "databaseName"], "properties": { "persistence": false } }
+        },
+        {
+          "if": { "required": ["engine"], "properties": { "engine": { "const": "postgresql" } } },
+          "then": { "properties": { "version": { "enum": ["15", "16", "17", "18", "19"] } } }
+        },
+        {
+          "if": { "required": ["engine"], "properties": { "engine": { "const": "mariadb" } } },
+          "then": { "properties": { "version": { "enum": ["10.11", "11.4", "11.8", "12.3", "13.1"] } } }
+        },
+        {
+          "if": { "required": ["engine"], "properties": { "engine": { "const": "redis" } } },
+          "then": {
+            "required": ["persistence"],
+            "properties": {
+              "version": { "enum": ["8.4", "8.6", "8.8", "8.10", "8.12"] },
+              "username": false,
+              "databaseName": false
+            }
+          }
+        }
+      ]
+    },
+    "databaseIdentifier": {
+      "type": "string",
+      "pattern": "^(?!pg_)[a-z][a-z0-9_]{0,62}$",
+      "not": { "enum": ["root", "postgres", "mysql", "healthcheck", "template0", "template1", "information_schema", "performance_schema", "sys"] }
     },
     "app": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "image"],
+      "required": ["name", "image", "node"],
       "properties": {
         "name": { "$ref": "#/$defs/slug" },
         "displayName": { "$ref": "#/$defs/slug" },

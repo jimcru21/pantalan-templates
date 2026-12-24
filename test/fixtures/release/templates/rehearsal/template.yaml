@@ -13,6 +13,11 @@ guide: guide.md
 upstream:
   repository: https://example.com/rehearsal/source
   documentation: https://example.com/rehearsal/docs
+project: workspace
+inputs:
+  - { name: workspace, type: project, required: true }
+  - { name: rehearsal-node, type: app-node, required: true }
 apps:
   - name: rehearsal
     image: example/rehearsal:1.2.3
+    node: rehearsal-node

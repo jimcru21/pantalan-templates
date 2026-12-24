@@ -4,6 +4,7 @@ import { parseArgs, TextDecoder } from 'node:util';
 import Ajv from 'ajv/dist/2020.js';
 import { SaxesParser } from 'saxes';
 import { parseDocument } from 'yaml';
+import { validateVaultwarden } from './vaultwarden.mjs';
 
 const licenses = new Set(JSON.parse(readFileSync(new URL(import.meta.resolve('spdx-license-ids')), 'utf8')));
 
@@ -26,6 +27,13 @@ const svgAttributes = new Set((
   'clipPathUnits gradientUnits gradientTransform spreadMethod offset stop-color stop-opacity'
 ).split(' '));
 const paint = /^(?:[a-z]+|#[\da-f]{3,8}|(?:rgba?|hsla?)\([\d.,%+/\s-]+\)|url\(#[\w.-]+\))$/iu;
+const credentialName = /(?:^|_)(?:(?:PASSWORD|PASSWD|PASS|TOKEN|SECRET|APIKEY|PRIVATEKEY|CREDENTIALS?)(?:_|$)|KEY$)/u;
+const connectionName = /(?:^|_)(?:(?:DATABASE|DB|POSTGRES(?:QL)?|MARIADB|MYSQL|REDIS|MONGO(?:DB)?)_(?:URL|URI)|DSN|CONNECTION_STRING)(?:_|$)/u;
+
+function hasUrlCredentials(value) {
+  const url = typeof value === 'string' ? URL.parse(value) : null;
+  return Boolean(url?.username || url?.password);
+}
 
 function readText(directory, file, field) {
   const path = join(directory, file);
@@ -58,6 +66,7 @@ function readIcon(directory, file) {
   const parser = new SaxesParser({ xmlns: true });
   let root = true;
   let hasShape = false;
+  let nonRenderingDepth = 0;
   function invalid() {
     throw new Error('icon.file: expected a static, self-contained SVG with no scripts, styles or external references');
   }
@@ -68,15 +77,19 @@ function readIcon(directory, file) {
     const shape = svgShapes.has(tag.local);
     if (tag.uri !== svgNamespace || (root && tag.local !== 'svg') || (!shape && !svgElements.has(tag.local))) invalid();
     root = false;
-    hasShape ||= shape;
+    hasShape ||= shape && nonRenderingDepth === 0;
+    if (nonRenderingDepth || !['svg', 'g'].includes(tag.local)) nonRenderingDepth++;
     for (const { name, uri, value } of Object.values(tag.attributes)) {
       if (name === 'xmlns' && value === svgNamespace) continue;
       if (uri || !svgAttributes.has(name)) invalid();
       if (['fill', 'stroke', 'stop-color', 'clip-path'].includes(name) && !paint.test(value.trim())) invalid();
     }
   });
+  parser.on('closetag', () => {
+    if (nonRenderingDepth) nonRenderingDepth--;
+  });
   parser.write(svg).close();
-  if (!hasShape) invalid();
+  if (!hasShape) throw new Error('icon.file: expected a rendered shape outside definitions and other non-rendering elements');
   return svg;
 }
 
@@ -108,6 +121,7 @@ function validateResources(definition) {
       : input.type === 'port' ? Number.isInteger(value) && value >= 1 && value <= 65535
       : ['string', 'boolean'].includes(input.type) && typeof value === input.type;
     if (!valid) throw new Error(`inputs.${i}.default: not permitted for this input type or outside its choices`);
+    if (hasUrlCredentials(value)) throw new Error(`inputs.${i}.default: cannot contain URL credentials`);
   }
 
   function requiredInput(name, type, field) {
@@ -120,8 +134,7 @@ function validateResources(definition) {
   const databases = definition.databases ?? [];
   const workloads = indexByName(definition.apps, 'apps');
   indexByName(databases, 'databases', workloads);
-  const multiple = workloads.size > 1;
-  if (multiple || definition.project) requiredInput(definition.project, 'project', 'project');
+  requiredInput(definition.project, 'project', 'project');
 
   const placements = new Set();
   function placement(node, field) {
@@ -134,7 +147,7 @@ function validateResources(definition) {
   for (const [i, app] of definition.apps.entries()) {
     const path = `apps.${i}`;
     if (app.displayName) requiredInput(app.displayName, 'string', `${path}.displayName`);
-    if (multiple || app.node) placement(app.node, `${path}.node`);
+    placement(app.node, `${path}.node`);
     indexByName(app.volumes ?? [], `${path}.volumes`);
     const mounts = new Set();
     for (const [j, volume] of (app.volumes ?? []).entries()) {
@@ -164,12 +177,19 @@ function validateResources(definition) {
         }
       }
 
-      const secret = /(?:^|_)(?:PASSWORD|PASSWD|TOKEN|SECRET|KEY|CREDENTIALS?)$/u.test(setting.name);
-      if (secret && ['fixed', 'domain-https-origin'].includes(setting.source)) {
-        throw new Error(`${field}.source: credential settings must use a secret input or local hash generation`);
+      const connection = connectionName.test(setting.name);
+      const credential = credentialName.test(setting.name);
+      const canGenerateHash = credential && !connection;
+      const secret = credential || connection;
+      if (secret && setting.source !== 'input' && !(canGenerateHash && setting.source === 'local-random-argon2id-phc')) {
+        const generation = canGenerateHash ? ' or local hash generation' : '';
+        throw new Error(`${field}.source: credential settings must use a secret input${generation}`);
       }
       if (!secret && setting.source === 'local-random-argon2id-phc') {
         throw new Error(`${field}.source: local hash generation is only for credential settings`);
+      }
+      if (setting.source === 'fixed' && hasUrlCredentials(setting.value)) {
+        throw new Error(`${field}.value: cannot contain URL credentials`);
       }
       if (setting.source === 'input') {
         const input = inputs.get(setting.input);
@@ -181,78 +201,11 @@ function validateResources(definition) {
       }
     }
   }
-  for (const [i, database] of databases.entries()) placement(database.node, `databases.${i}.node`);
+  for (const [i, database] of databases.entries()) {
+    placement(database.node, `databases.${i}.node`);
+    requiredInput(database.passwordInput, 'secret', `databases.${i}.passwordInput`);
+  }
   return inputs;
-}
-
-function validateVaultwarden(definition, inputs) {
-  const [app] = definition.apps;
-  if (!definition.project) throw new Error('project: Vaultwarden requires a selected Project');
-  const appName = inputs.get(app.displayName);
-  if (!appName?.default) throw new Error('apps.0.displayName: Vaultwarden requires an editable App name with a default');
-  if (!app.node) throw new Error('apps.0.node: Vaultwarden requires an explicit App Node');
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/u.test(definition.applicationVersion) ||
-      !app.image.startsWith(`vaultwarden/server:${definition.applicationVersion}@sha256:`)) {
-    throw new Error('apps.0.image: Vaultwarden requires a stable release tag matching applicationVersion and a digest');
-  }
-  if (app.httpPort !== 80) throw new Error('apps.0.httpPort: Vaultwarden requires internal HTTP port 80');
-  if (app.storage !== 'sqlite') throw new Error('apps.0.storage: Vaultwarden requires SQLite');
-  if (app.volumes?.length !== 1 || app.volumes[0].mountPath !== '/data') {
-    throw new Error('apps.0.volumes: Vaultwarden requires one App-owned Volume mounted at /data');
-  }
-  if (app.domains?.length !== 1 || app.domains[0].scheme !== 'https') {
-    throw new Error('apps.0.domains: Vaultwarden requires one serving HTTPS Domain');
-  }
-  if (app.readiness?.path !== '/alive') throw new Error('apps.0.readiness.path: expected /alive');
-  const settings = new Map((app.settings ?? []).map((setting) => [setting.name, setting]));
-  if (settings.get('DOMAIN')?.source !== 'domain-https-origin') {
-    throw new Error('apps.0.settings.DOMAIN: must derive from the serving HTTPS Domain');
-  }
-  if (settings.get('SIGNUPS_ALLOWED')?.value !== false) {
-    throw new Error('apps.0.settings.SIGNUPS_ALLOWED: must be fixed to false');
-  }
-  if (settings.get('ADMIN_TOKEN')?.source !== 'local-random-argon2id-phc') {
-    throw new Error('apps.0.settings.ADMIN_TOKEN: must use local generation and supply only an Argon2id PHC hash');
-  }
-  function smtpInput(name, type, required = true) {
-    const setting = settings.get(name);
-    const input = inputs.get(setting?.input);
-    if (setting?.source !== 'input' || input?.type !== type || input.required !== required || input.group !== 'advanced') {
-      throw new Error(`apps.0.settings.${name}: must reference ${required ? 'a required' : 'an optional'} advanced ${type} input`);
-    }
-    return input;
-  }
-
-  const host = smtpInput('SMTP_HOST', 'hostname');
-  if (host.name === app.domains[0].hostname) {
-    throw new Error('apps.0.settings.SMTP_HOST: must use an input separate from the serving Domain hostname');
-  }
-  smtpInput('SMTP_FROM', 'email');
-  const security = smtpInput('SMTP_SECURITY', 'enum');
-  const port = smtpInput('SMTP_PORT', 'port');
-  const username = smtpInput('SMTP_USERNAME', 'string', false);
-  const password = smtpInput('SMTP_PASSWORD', 'secret', false);
-  if (security.choices.length !== 2 || !security.choices.includes('starttls') || !security.choices.includes('force_tls') ||
-      security.default === undefined) {
-    throw new Error('apps.0.settings.SMTP_SECURITY: must offer only STARTTLS and implicit TLS, with a default');
-  }
-  if (port.default !== (security.default === 'starttls' ? 587 : 465)) {
-    throw new Error('apps.0.settings.SMTP_PORT: default must match the transport (587 for STARTTLS, 465 for implicit TLS)');
-  }
-  if (username.requiredWith !== password.name || password.requiredWith !== username.name) {
-    throw new Error('apps.0.settings.SMTP_USERNAME: username and secret password must be supplied together or both omitted');
-  }
-
-  // Other settings could bypass signup restrictions, TLS checks, admin authentication or the data mount.
-  const allowed = new Set([
-    'DOMAIN', 'SIGNUPS_ALLOWED', 'ADMIN_TOKEN',
-    'SMTP_HOST', 'SMTP_FROM', 'SMTP_SECURITY', 'SMTP_PORT', 'SMTP_USERNAME', 'SMTP_PASSWORD',
-  ]);
-  for (const [i, { name }] of (app.settings ?? []).entries()) {
-    if (allowed.has(name)) continue;
-    const field = ['SIGNUPS_DOMAINS_WHITELIST', 'DISABLE_ADMIN_TOKEN'].includes(name) ? name : i;
-    throw new Error(`apps.0.settings.${field}: not permitted in the unreleased Vaultwarden Template`);
-  }
 }
 
 function validateDefinition(definition) {
@@ -283,11 +236,7 @@ function validateDefinition(definition) {
     if (link && !URL.canParse(link)) throw new Error(`${field}: expected a valid HTTPS URL`);
   }
   const inputs = validateResources(definition);
-  if (definition.slug === 'vaultwarden') {
-    if (definition.apps.length !== 1) throw new Error('apps: Vaultwarden requires exactly one App');
-    if (definition.databases?.length) throw new Error('databases: Vaultwarden uses SQLite, not a separate Database');
-    validateVaultwarden(definition, inputs);
-  }
+  if (definition.slug === 'vaultwarden') validateVaultwarden(definition, inputs);
 }
 
 function inEntry(name, operation) {
@@ -303,9 +252,11 @@ function loadCatalog(templates) {
   const dirs = readdirSync(templates, { withFileTypes: true })
     .filter((dir) => dir.name !== '.gitkeep' || !dir.isFile())
     .sort((a, b) => a.name < b.name ? -1 : 1);
-  for (const dir of dirs) {
-    if (!slugPattern.test(dir.name) || !dir.isDirectory()) {
-      throw new Error('templates: expected a kebab-case entry directory');
+  for (const [i, dir] of dirs.entries()) {
+    const validSlug = slugPattern.test(dir.name);
+    if (!validSlug || !dir.isDirectory()) {
+      const locator = validSlug ? dir.name : `entry #${i + 1}`;
+      throw new Error(`templates/${locator}: expected a kebab-case entry directory (no symlinks)`);
     }
     inEntry(dir.name, () => {
       const directory = join(templates, dir.name);

@@ -7,7 +7,7 @@
   "scripts": {
     "catalog:validate": "node scripts/catalog.mjs validate",
     "catalog:generate": "node scripts/catalog.mjs generate",
-    "test": "node --test test/catalog.test.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "ajv": "^8.18.0",

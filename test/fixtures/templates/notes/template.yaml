@@ -16,6 +16,11 @@ upstream:
 capacity:
   guidance: Start with 256 MiB of memory.
   source: https://example.com/notes/requirements
+project: workspace
+inputs:
+  - { name: workspace, type: project, required: true }
+  - { name: notes-node, type: app-node, required: true }
 apps:
   - name: notes
     image: example/notes:1.2.3
+    node: notes-node

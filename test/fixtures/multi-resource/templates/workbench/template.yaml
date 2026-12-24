@@ -24,6 +24,8 @@ inputs:
   - { name: assets-host, type: hostname, required: true }
   - { name: worker-host, type: hostname, required: true }
   - { name: sql-url, type: secret, required: true }
+  - { name: records-password, type: secret, required: true }
+  - { name: queue-password, type: secret, required: true }
 apps:
   - name: web
     image: example/workbench:1.2.3
@@ -45,5 +47,16 @@ apps:
     domains:
       - { name: status, scheme: http, hostname: worker-host }
 databases:
-  - { name: records, engine: postgresql, node: sql-node }
-  - { name: queue, engine: redis, node: cache-node }
+  - name: records
+    engine: postgresql
+    node: sql-node
+    version: '17'
+    username: workbench
+    databaseName: records
+    passwordInput: records-password
+  - name: queue
+    engine: redis
+    node: cache-node
+    version: '8.4'
+    persistence: false
+    passwordInput: queue-password

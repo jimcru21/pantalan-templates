@@ -43,7 +43,16 @@ test('publishes separately placed Apps and Databases with App-owned Domains and 
   assert.deepEqual(inputs.filter(({ type }) => type === 'app-node').map(({ name, required }) => [name, required]), [
     ['web-node', true], ['worker-node', true], ['sql-node', true], ['cache-node', true],
   ]);
-  assert.deepEqual(databases.map(({ engine }) => engine), ['postgresql', 'redis']);
+  assert.deepEqual(databases, [
+    {
+      name: 'records', engine: 'postgresql', node: 'sql-node', version: '17',
+      username: 'workbench', databaseName: 'records', passwordInput: 'records-password',
+    },
+    { name: 'queue', engine: 'redis', node: 'cache-node', version: '8.4', persistence: false, passwordInput: 'queue-password' },
+  ]);
+  for (const name of ['records-password', 'queue-password']) {
+    assert.deepEqual(inputs.find((input) => input.name === name), { name, type: 'secret', required: true });
+  }
   assert.deepEqual(apps.map(({ name, domains }) => [name, domains]), [
     ['web', [
       { name: 'public', scheme: 'https', hostname: 'public-host' },
@@ -60,6 +69,25 @@ test('publishes separately placed Apps and Databases with App-owned Domains and 
     { name: 'DATABASE_URL', source: 'input', input: 'sql-url' },
   ]);
   assert.equal(apps[1].volumes, undefined);
+});
+
+test('publishes MariaDB identifiers and preserves explicitly enabled Redis persistence', (t) => {
+  const { templates, output } = setup(t, multiResource);
+  const path = join(templates, 'workbench', 'template.yaml');
+  const draft = parse(readFileSync(path, 'utf8'));
+  draft.databases[0].engine = 'mariadb';
+  draft.databases[0].version = '11.4';
+  draft.databases[1].persistence = true;
+  writeFileSync(path, stringify(draft));
+  succeeds(run('validate', '--templates', templates));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const { definition } = JSON.parse(readFileSync(output)).templates[0];
+  const [maria, redis] = definition.databases;
+  assert.deepEqual(maria, {
+    name: 'records', engine: 'mariadb', node: 'sql-node', version: '11.4',
+    username: 'workbench', databaseName: 'records', passwordInput: 'records-password',
+  });
+  assert.equal(redis.persistence, true);
 });
 
 test('keeps test fixtures out of the default Catalog', (t) => {
@@ -89,7 +117,12 @@ test('validates and generates a self-contained single-App Catalog', (t) => {
     guide: 'guide.md',
     upstream: { repository: 'https://example.com/notes/source', documentation: 'https://example.com/notes/docs' },
     capacity: { guidance: 'Start with 256 MiB of memory.', source: 'https://example.com/notes/requirements' },
-    apps: [{ name: 'notes', image: 'example/notes:1.2.3' }],
+    project: 'workspace',
+    inputs: [
+      { name: 'workspace', type: 'project', required: true },
+      { name: 'notes-node', type: 'app-node', required: true },
+    ],
+    apps: [{ name: 'notes', image: 'example/notes:1.2.3', node: 'notes-node' }],
   });
   assert.equal(template.iconSvg, readFileSync(join(entry, 'icon.svg'), 'utf8'));
   assert.equal(template.guideMarkdown, readFileSync(join(entry, 'guide.md'), 'utf8'));
@@ -114,8 +147,9 @@ test('publishes the Vaultwarden deployment contract without resolving credential
   assert.equal(definition.name, 'Vaultwarden');
   assert.equal(definition.category, 'Security');
   assert.match(definition.description, /password manager/i);
-  assert.equal(definition.revision, 2);
-  assert.equal(definition.applicationVersion, '1.38.0');
+  const source = parse(readFileSync(new URL('../templates/vaultwarden/template.yaml', import.meta.url), 'utf8'));
+  assert.deepEqual(definition, source);
+  assert.match(definition.applicationVersion, /^\d+\.\d+\.\d+$/u);
   assert.deepEqual(definition.icon, { file: 'icon.svg', license: 'MIT', attribution: 'Pantalan Templates contributors' });
   assert.match(iconSvg, /<svg\b/);
   assert.match(guideMarkdown, /persistence is not a backup/i);
@@ -131,12 +165,13 @@ test('publishes the Vaultwarden deployment contract without resolving credential
     { name: 'hostname', type: 'hostname', required: true },
   ]);
   assert.equal(definition.apps.length, 1);
-  const { settings, ...workload } = app;
+  const { image, settings, ...workload } = app;
+  assert.match(image, /^vaultwarden\/server:\d+\.\d+\.\d+@sha256:[a-f0-9]{64}$/u);
+  assert.equal(image.split('@')[0], `vaultwarden/server:${definition.applicationVersion}`);
   assert.deepEqual(workload, {
     name: 'vaultwarden',
     displayName: 'app-name',
     node: 'app-node',
-    image: 'vaultwarden/server:1.38.0@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950',
     httpPort: 80,
     storage: 'sqlite',
     volumes: [{ name: 'vault-data', mountPath: '/data' }],
@@ -184,11 +219,13 @@ test('declares encrypted SMTP with STARTTLS defaults and accepts implicit TLS on
   inspect('force_tls', 465);
 });
 
-function rejectsBoth(templates, output, slug, field, good, secret) {
-  for (const [command, options] of [['validate', []], ['generate', ['--output', output]]]) {
+function rejects({ templates, output, good, secret }, diagnostic, { both = true } = {}) {
+  const commands = both ? ['validate', 'generate'] : ['generate'];
+  for (const command of commands) {
+    const options = command === 'generate' ? ['--output', output] : [];
     const { status, stderr, stdout } = run(command, '--templates', templates, ...options);
-    assert.equal(status, 1, `${command} accepted ${slug}/${field}`);
-    assert.ok(stderr.startsWith(`${slug}/template.yaml: ${field}:`), stderr);
+    assert.equal(status, 1, `${command} accepted input; expected ${diagnostic}`);
+    assert.ok(stderr.startsWith(diagnostic), stderr);
     if (secret) assert.ok(!`${stdout}${stderr}`.includes(secret));
     assert.deepEqual(readFileSync(output), good);
   }
@@ -218,6 +255,19 @@ test('rejects invalid multi-resource blueprints without replacing the good Catal
     ['databases.0.node', ({ databases }) => { databases[0].node = 'workspace'; }],
     ['databases.0.node', ({ inputs }) => { inputs[3].required = false; }],
     ['databases.0.engine', ({ databases }) => { databases[0].engine = 'sqlite'; }],
+    ['databases.0.version', ({ databases }) => { delete databases[0].version; }],
+    ['databases.0.version', ({ databases }) => { databases[0].version = '8.4'; }],
+    ['databases.0.passwordInput', ({ databases }) => { delete databases[0].passwordInput; }],
+    ['databases.0.passwordInput', ({ databases }) => { databases[0].passwordInput = 'public-host'; }],
+    ['databases.0.passwordInput', ({ inputs }) => { inputs.find(({ name }) => name === 'records-password').required = false; }],
+    ['databases.0.password', ({ databases }) => { databases[0].password = 'fixture-db-password-never-echo'; }],
+    ['databases.0.username', ({ databases }) => { databases[0].username = 'pg_user'; }],
+    ['databases.0.databaseName', ({ databases }) => { databases[0].databaseName = 'template1'; }],
+    ['databases.0.databaseName', ({ databases }) => { delete databases[0].databaseName; }],
+    ['databases.0.persistence', ({ databases }) => { databases[0].persistence = true; }],
+    ['databases.1.persistence', ({ databases }) => { delete databases[1].persistence; }],
+    ['databases.1.username', ({ databases }) => { databases[1].username = 'workbench'; }],
+    ['databases.1.databaseName', ({ databases }) => { databases[1].databaseName = 'queue'; }],
     ['databases.0.domains', ({ databases, apps }) => { databases[0].domains = structuredClone(apps[0].domains); }],
     ['databases.0.project', ({ databases }) => { databases[0].project = 'other'; }],
     ['apps.0.volumes.1.name', ({ apps }) => { apps[0].volumes[1].name = 'uploads'; }],
@@ -239,7 +289,7 @@ test('rejects invalid multi-resource blueprints without replacing the good Catal
     const draft = structuredClone(definition);
     change(draft);
     writeFileSync(templatePath, stringify(draft));
-    rejectsBoth(templates, output, 'workbench', field, good);
+    rejects({ templates, output, good, secret: 'fixture-db-password-never-echo' }, `workbench/template.yaml: ${field}:`);
   }
 });
 
@@ -253,6 +303,7 @@ test('checks declared input types and setting sources without resolving operator
     { name: 'allow-signup', type: 'boolean', required: true, default: true },
     { name: 'service-key', type: 'secret', required: false },
     { name: 'theme', type: 'enum', required: false, choices: ['light', 'dark'], default: 'dark' },
+    ...definition.inputs,
   ];
   app.httpPort = 8080;
   app.domains = [{ name: 'public', scheme: 'https', hostname: 'host' }];
@@ -273,7 +324,8 @@ test('checks declared input types and setting sources without resolving operator
     ['inputs.1.default', ({ inputs }) => { inputs[1].default = 'true'; }],
     ['inputs.2.default', ({ inputs }) => { inputs[2].default = secret; }],
     ['inputs.3.default', ({ inputs }) => { inputs[3].default = 'neon'; }],
-    ['inputs.4.name', ({ inputs }) => inputs.push({ ...inputs[0] })],
+    ['inputs.6.default', ({ inputs }) => inputs.push({ name: 'backend', type: 'string', required: false, default: `https://operator:${secret}@example.com/` })],
+    ['inputs.6.name', ({ inputs }) => inputs.push({ ...inputs[0] })],
     ['project', (draft) => { draft.project = 'host'; }],
     ['apps.0.domains.0.hostname', ({ apps }) => { apps[0].domains[0].hostname = 'unknown'; }],
     ['apps.0.settings.0.domain', ({ apps }) => { apps[0].domains[0].scheme = 'http'; }],
@@ -287,7 +339,7 @@ test('checks declared input types and setting sources without resolving operator
     const draft = structuredClone(definition);
     change(draft);
     writeFileSync(templatePath, stringify(draft));
-    rejectsBoth(templates, output, 'notes', field, good, secret);
+    rejects({ templates, output, good, secret }, `notes/template.yaml: ${field}:`);
   }
 });
 
@@ -316,6 +368,17 @@ test('rejects Vaultwarden persistence, HTTPS and onboarding regressions', (t) =>
     ['apps.0.settings.0.domain', (app) => { app.domains[0].scheme = 'http'; }],
     ['apps.0.readiness.path', (app) => { app.readiness.path = '/'; }],
     ['apps.0.settings.SIGNUPS_ALLOWED', (app) => { app.settings[1].value = true; }],
+    ['apps.0.image', (app) => { app.image = app.image.split('@')[0]; }],
+    ['apps.0.image', (app) => { app.image = app.image.replace(/:\d+\.\d+\.\d+@/u, ':0.0.0@'); }],
+    ['apps.0.settings.LOG_LEVEL', (app) => {
+      app.settings.push({ name: 'LOG_LEVEL', source: 'fixed', value: 'info,vaultwarden::sso=debug' });
+    }],
+    ['apps.0.settings.LOG_LEVEL', (app) => {
+      app.settings.push({ name: 'LOG_LEVEL', source: 'input', input: 'app-name' });
+    }],
+    [`apps.0.settings.${added}`, (app) => {
+      app.settings.push({ name: 'SSO_DEBUG_TOKENS', source: 'fixed', value: true });
+    }],
     ['apps.0.settings.SIGNUPS_DOMAINS_WHITELIST', (app) => {
       app.settings.push({ name: 'SIGNUPS_DOMAINS_WHITELIST', source: 'fixed', value: 'example.com' });
     }],
@@ -355,7 +418,7 @@ test('rejects Vaultwarden persistence, HTTPS and onboarding regressions', (t) =>
     const draft = structuredClone(definition);
     change(draft.apps[0], draft.inputs);
     writeFileSync(templatePath, stringify(draft));
-    rejectsBoth(templates, output, 'vaultwarden', field, good, marker);
+    rejects({ templates, output, good, secret: marker }, `vaultwarden/template.yaml: ${field}:`);
   }
 });
 
@@ -371,18 +434,8 @@ test('rejects unsafe or invalid entries without exposing credentials or replacin
   succeeds(run('generate', '--templates', templates, '--output', output));
   const good = readFileSync(output);
 
-  function rejects(field, slug = 'notes', alsoValidate = false) {
-    const commands = [
-      ['generate', '--templates', templates, '--output', output],
-      ...(alsoValidate ? [['validate', '--templates', templates]] : []),
-    ];
-    for (const [command, ...args] of commands) {
-      const result = run(command, ...args);
-      assert.equal(result.status, 1, `${command}, ${slug}, ${field}: ${result.stderr}`);
-      assert.match(result.stderr, new RegExp(`${slug}/template\\.yaml: ${field.replaceAll('.', '\\.')}`));
-      assert.ok(!`${result.stdout}${result.stderr}`.includes(secret));
-      assert.deepEqual(readFileSync(output), good);
-    }
+  function rejectEntry(field, slug = 'notes', both = false) {
+    rejects({ templates, output, good, secret }, `${slug}/template.yaml: ${field}`, { both });
   }
 
   for (const [field, changed] of [
@@ -404,14 +457,14 @@ test('rejects unsafe or invalid entries without exposing credentials or replacin
     ['apps.0', `${source}    ${secret}: "secret in a key"\n`],
   ]) {
     writeFileSync(templatePath, changed);
-    rejects(field);
+    rejectEntry(field);
   }
   writeFileSync(templatePath, source);
 
   rmSync(iconPath);
-  rejects('icon.file');
+  rejectEntry('icon.file');
   symlinkSync(guidePath, iconPath);
-  rejects('icon.file');
+  rejectEntry('icon.file');
   rmSync(iconPath);
   for (const badIcon of [
     '<svg',
@@ -424,23 +477,100 @@ test('rejects unsafe or invalid entries without exposing credentials or replacin
     `<!DOCTYPE svg [<!ENTITY x "${secret}">]>${icon}`,
   ]) {
     writeFileSync(iconPath, badIcon);
-    rejects('icon.file');
+    rejectEntry('icon.file');
   }
   writeFileSync(iconPath, icon);
 
   rmSync(guidePath);
-  rejects('guide');
+  rejectEntry('guide');
   writeFileSync(guidePath, ' \n');
-  rejects('guide');
+  rejectEntry('guide');
   writeFileSync(guidePath, Buffer.from([0xff]));
-  rejects('guide');
+  rejectEntry('guide');
   writeFileSync(guidePath, guide);
 
   const other = join(templates, 'zzz');
   cpSync(entry, other, { recursive: true });
-  rejects('slug: duplicate', 'zzz', true);
+  rejectEntry('slug: duplicate', 'zzz', true);
   writeFileSync(join(other, 'template.yaml'), source.replace('slug: notes', 'slug: zzz').replace('schemaVersion: 1', 'schemaVersion: 99'));
-  rejects('schemaVersion', 'zzz', true);
+  rejectEntry('schemaVersion', 'zzz', true);
+});
+
+test('requires a Project and explicit App Node even for a single App', async (t) => {
+  for (const field of ['project', 'apps.0.node']) {
+    await t.test(field, (t) => {
+      const { templates, output, entry } = setup(t);
+      const path = join(entry, 'template.yaml');
+      const draft = parse(readFileSync(path, 'utf8'));
+      succeeds(run('generate', '--templates', templates, '--output', output));
+      const good = readFileSync(output);
+      if (field === 'project') delete draft.project;
+      else delete draft.apps[0].node;
+      writeFileSync(path, stringify(draft));
+      rejects({ templates, output, good }, `notes/template.yaml: ${field}:`);
+    });
+  }
+});
+
+test('rejects short password names and credential-bearing connection URLs', async (t) => {
+  const marker = 'fixture-secret-never-print';
+  for (const [name, source, payload, field] of [
+    ['SMTP_PASS', 'fixed', { value: marker }, 'source'],
+    ['PASSWORD_FILE', 'fixed', { value: marker }, 'source'],
+    ['DATABASE_URL', 'fixed', { value: `postgresql://workbench:${marker}@records/records` }, 'source'],
+    ['DATABASE_URL', 'input', { input: 'connection' }, 'input'],
+    ['BACKEND', 'fixed', { value: `https://operator:${marker}@example.com/` }, 'value'],
+  ]) {
+    await t.test(`${name} ${source}`, (t) => {
+      const { templates, output, entry } = setup(t);
+      const path = join(entry, 'template.yaml');
+      const draft = parse(readFileSync(path, 'utf8'));
+      succeeds(run('generate', '--templates', templates, '--output', output));
+      const good = readFileSync(output);
+      (draft.inputs ??= []).push({ name: 'connection', type: 'string', required: true });
+      draft.apps[0].settings = [{ name, source, ...payload }];
+      writeFileSync(path, stringify(draft));
+      rejects({ templates, output, good, secret: marker }, `notes/template.yaml: apps.0.settings.0.${field}:`);
+    });
+  }
+});
+
+test('rejects an icon with shapes only in non-rendered definitions', (t) => {
+  const { templates, output, entry } = setup(t);
+  const iconPath = join(entry, 'icon.svg');
+  const icon = '<svg xmlns="http://www.w3.org/2000/svg"><defs><g><path d="M0 0h8v8z"/></g></defs>';
+  const goodIcon = `${icon}<g><rect width="8" height="8"/></g></svg>`;
+  writeFileSync(iconPath, goodIcon);
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const good = readFileSync(output);
+  assert.equal(JSON.parse(good).templates[0].iconSvg, goodIcon);
+  writeFileSync(iconPath, `${icon}</svg>`);
+  rejects({ templates, output, good }, 'notes/template.yaml: icon.file:');
+});
+
+test('locates invalid Catalog entries without echoing unsafe filenames', async (t) => {
+  for (const [name, locator] of [['zzz', 'zzz'], ['zzz fixture-secret', 'entry #2']]) {
+    await t.test(locator, (t) => {
+      const { templates, output, entry } = setup(t);
+      succeeds(run('generate', '--templates', templates, '--output', output));
+      const good = readFileSync(output);
+      symlinkSync(entry, join(templates, name), 'dir');
+      rejects({ templates, output, good, secret: 'fixture-secret' }, `templates/${locator}:`);
+    });
+  }
+});
+
+test('publishes a constrained fixed Vaultwarden log level', (t) => {
+  const { templates, output } = setup(t, new URL('../templates/', import.meta.url));
+  const path = join(templates, 'vaultwarden', 'template.yaml');
+  const draft = parse(readFileSync(path, 'utf8'));
+  const logging = { name: 'LOG_LEVEL', source: 'fixed', value: 'info' };
+  draft.apps[0].settings.push(logging);
+  writeFileSync(path, stringify(draft));
+  succeeds(run('validate', '--templates', templates));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const { definition } = JSON.parse(readFileSync(output)).templates[0];
+  assert.deepEqual(definition.apps[0].settings.find(({ name }) => name === 'LOG_LEVEL'), logging);
 });
 
 test('reproduces bytes across discovery orders and detects drift without overwriting', (t) => {
