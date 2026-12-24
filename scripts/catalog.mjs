@@ -94,10 +94,18 @@ function validateResources(definition) {
     if ((input.type === 'enum') !== Object.hasOwn(input, 'choices')) {
       throw new Error(`inputs.${i}.choices: required for enum inputs and forbidden for other types`);
     }
+    if (input.requiredWith) {
+      const other = inputs.get(input.requiredWith);
+      if (!other || other === input || input.required || other.required ||
+          Object.hasOwn(input, 'default') || Object.hasOwn(other, 'default')) {
+        throw new Error(`inputs.${i}.requiredWith: must connect two different optional inputs without defaults`);
+      }
+    }
     if (!Object.hasOwn(input, 'default')) continue;
     const value = input.default;
     const valid = input.type === 'enum' ? input.choices.includes(value)
       : input.type === 'integer' ? Number.isSafeInteger(value)
+      : input.type === 'port' ? Number.isInteger(value) && value >= 1 && value <= 65535
       : ['string', 'boolean'].includes(input.type) && typeof value === input.type;
     if (!valid) throw new Error(`inputs.${i}.default: not permitted for this input type or outside its choices`);
   }
@@ -131,16 +139,21 @@ function validateResources(definition) {
     indexByName(app.settings ?? [], `${path}.settings`);
     for (const [j, setting] of (app.settings ?? []).entries()) {
       const field = `${path}.settings.${j}`;
-      const payload = { fixed: 'value', input: 'input', 'domain-https-origin': 'domain' }[setting.source];
-      for (const key of ['value', 'input', 'domain']) {
+      const payload = {
+        fixed: 'value', input: 'input', 'domain-https-origin': 'domain', 'local-random-argon2id-phc': 'generation',
+      }[setting.source];
+      for (const key of ['value', 'input', 'domain', 'generation']) {
         if (Object.hasOwn(setting, key) !== (key === payload)) {
           throw new Error(`${field}.${key}: incompatible with the selected source`);
         }
       }
 
       const secret = /(?:^|_)(?:PASSWORD|PASSWD|TOKEN|SECRET|KEY|CREDENTIALS?)$/u.test(setting.name);
-      if (secret && setting.source !== 'input') {
-        throw new Error(`${field}.source: credential settings must reference a secret input`);
+      if (secret && ['fixed', 'domain-https-origin'].includes(setting.source)) {
+        throw new Error(`${field}.source: credential settings must use a secret input or local hash generation`);
+      }
+      if (!secret && setting.source === 'local-random-argon2id-phc') {
+        throw new Error(`${field}.source: local hash generation is only for credential settings`);
       }
       if (setting.source === 'input') {
         const input = inputs.get(setting.input);
@@ -152,12 +165,13 @@ function validateResources(definition) {
       }
     }
   }
+  return inputs;
 }
 
-function validateVaultwarden(definition) {
+function validateVaultwarden(definition, inputs) {
   const [app] = definition.apps;
   if (!definition.project) throw new Error('project: Vaultwarden requires a selected Project');
-  const appName = definition.inputs?.find(({ name }) => name === app.displayName);
+  const appName = inputs.get(app.displayName);
   if (!appName?.default) throw new Error('apps.0.displayName: Vaultwarden requires an editable App name with a default');
   if (!app.node) throw new Error('apps.0.node: Vaultwarden requires an explicit App Node');
   if (!/^[0-9]+\.[0-9]+\.[0-9]+$/u.test(definition.applicationVersion) ||
@@ -180,10 +194,46 @@ function validateVaultwarden(definition) {
   if (settings.get('SIGNUPS_ALLOWED')?.value !== false) {
     throw new Error('apps.0.settings.SIGNUPS_ALLOWED: must be fixed to false');
   }
-  // Other settings could bypass signup restrictions, admin authentication or the data mount.
+  if (settings.get('ADMIN_TOKEN')?.source !== 'local-random-argon2id-phc') {
+    throw new Error('apps.0.settings.ADMIN_TOKEN: must use local generation and supply only an Argon2id PHC hash');
+  }
+  function smtpInput(name, type, required = true) {
+    const setting = settings.get(name);
+    const input = inputs.get(setting?.input);
+    if (setting?.source !== 'input' || input?.type !== type || input.required !== required || input.group !== 'advanced') {
+      throw new Error(`apps.0.settings.${name}: must reference ${required ? 'a required' : 'an optional'} advanced ${type} input`);
+    }
+    return input;
+  }
+
+  const host = smtpInput('SMTP_HOST', 'hostname');
+  if (host.name === app.domains[0].hostname) {
+    throw new Error('apps.0.settings.SMTP_HOST: must use an input separate from the serving Domain hostname');
+  }
+  smtpInput('SMTP_FROM', 'email');
+  const security = smtpInput('SMTP_SECURITY', 'enum');
+  const port = smtpInput('SMTP_PORT', 'port');
+  const username = smtpInput('SMTP_USERNAME', 'string', false);
+  const password = smtpInput('SMTP_PASSWORD', 'secret', false);
+  if (security.choices.length !== 2 || !security.choices.includes('starttls') || !security.choices.includes('force_tls') ||
+      security.default === undefined) {
+    throw new Error('apps.0.settings.SMTP_SECURITY: must offer only STARTTLS and implicit TLS, with a default');
+  }
+  if (port.default !== (security.default === 'starttls' ? 587 : 465)) {
+    throw new Error('apps.0.settings.SMTP_PORT: default must match the transport (587 for STARTTLS, 465 for implicit TLS)');
+  }
+  if (username.requiredWith !== password.name || password.requiredWith !== username.name) {
+    throw new Error('apps.0.settings.SMTP_USERNAME: username and secret password must be supplied together or both omitted');
+  }
+
+  // Other settings could bypass signup restrictions, TLS checks, admin authentication or the data mount.
+  const allowed = new Set([
+    'DOMAIN', 'SIGNUPS_ALLOWED', 'ADMIN_TOKEN',
+    'SMTP_HOST', 'SMTP_FROM', 'SMTP_SECURITY', 'SMTP_PORT', 'SMTP_USERNAME', 'SMTP_PASSWORD',
+  ]);
   for (const [i, { name }] of (app.settings ?? []).entries()) {
-    if (name === 'DOMAIN' || name === 'SIGNUPS_ALLOWED') continue;
-    const field = ['SIGNUPS_DOMAINS_WHITELIST', 'ADMIN_TOKEN', 'DISABLE_ADMIN_TOKEN'].includes(name) ? name : i;
+    if (allowed.has(name)) continue;
+    const field = ['SIGNUPS_DOMAINS_WHITELIST', 'DISABLE_ADMIN_TOKEN'].includes(name) ? name : i;
     throw new Error(`apps.0.settings.${field}: not permitted in the unreleased Vaultwarden Template`);
   }
 }
@@ -215,8 +265,8 @@ function validateDefinition(definition) {
   ]) {
     if (link && !URL.canParse(link)) throw new Error(`${field}: expected a valid HTTPS URL`);
   }
-  validateResources(definition);
-  if (definition.slug === 'vaultwarden') validateVaultwarden(definition);
+  const inputs = validateResources(definition);
+  if (definition.slug === 'vaultwarden') validateVaultwarden(definition, inputs);
 }
 
 function inEntry(name, operation) {

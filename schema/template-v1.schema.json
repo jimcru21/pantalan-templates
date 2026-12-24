@@ -80,8 +80,10 @@
       "required": ["name", "type", "required"],
       "properties": {
         "name": { "$ref": "#/$defs/slug" },
-        "type": { "enum": ["string", "integer", "boolean", "enum", "secret", "hostname", "project", "app-node"] },
+        "type": { "enum": ["string", "integer", "boolean", "enum", "secret", "hostname", "email", "port", "project", "app-node"] },
         "required": { "type": "boolean" },
+        "group": { "const": "advanced" },
+        "requiredWith": { "$ref": "#/$defs/slug" },
         "default": { "$ref": "#/$defs/scalar" },
         "choices": {
           "type": "array",
@@ -125,10 +127,19 @@
       "required": ["name", "source"],
       "properties": {
         "name": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
-        "source": { "enum": ["fixed", "input", "domain-https-origin"] },
+        "source": { "enum": ["fixed", "input", "domain-https-origin", "local-random-argon2id-phc"] },
         "value": { "$ref": "#/$defs/scalar" },
         "input": { "$ref": "#/$defs/slug" },
-        "domain": { "$ref": "#/$defs/slug" }
+        "domain": { "$ref": "#/$defs/slug" },
+        "generation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["randomBytes", "display"],
+          "properties": {
+            "randomBytes": { "const": 32 },
+            "display": { "const": "once" }
+          }
+        }
       }
     },
     "scalar": { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "integer" }, { "type": "boolean" }] },

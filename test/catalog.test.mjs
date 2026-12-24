@@ -54,17 +54,26 @@ test('validates and generates a self-contained single-App Catalog', (t) => {
   assert.equal(template.guideMarkdown, readFileSync(join(entry, 'guide.md'), 'utf8'));
 });
 
-test('publishes the unreleased Vaultwarden deployment contract without resolving inputs', (t) => {
+test('publishes the Vaultwarden deployment contract without resolving credentials', (t) => {
   const { output } = setup(t);
   succeeds(run('validate'));
   succeeds(run('generate', '--output', output));
   const { templates } = JSON.parse(readFileSync(output, 'utf8'));
   const { definition, iconSvg, guideMarkdown } = templates.find(({ definition }) => definition.slug === 'vaultwarden') ?? {};
   assert.ok(definition, 'Catalog must include Vaultwarden');
+  const [app] = definition.apps;
+  assert.deepEqual(app.settings.find(({ name }) => name === 'ADMIN_TOKEN'), {
+    name: 'ADMIN_TOKEN',
+    source: 'local-random-argon2id-phc',
+    generation: { randomBytes: 32, display: 'once' },
+  });
+  assert.ok(!app.settings.some(({ name }) =>
+    name === 'DISABLE_ADMIN_TOKEN' || name === 'SIGNUPS_DOMAINS_WHITELIST'));
+  assert.ok(!JSON.stringify(definition).includes('$argon2id$'));
   assert.equal(definition.name, 'Vaultwarden');
   assert.equal(definition.category, 'Security');
   assert.match(definition.description, /password manager/i);
-  assert.equal(definition.revision, 1);
+  assert.equal(definition.revision, 2);
   assert.equal(definition.applicationVersion, '1.38.0');
   assert.deepEqual(definition.icon, { file: 'icon.svg', license: 'MIT', attribution: 'Pantalan Templates contributors' });
   assert.match(iconSvg, /<svg\b/);
@@ -74,13 +83,15 @@ test('publishes the unreleased Vaultwarden deployment contract without resolving
     documentation: 'https://github.com/dani-garcia/vaultwarden/wiki',
   });
   assert.deepEqual(definition.project, 'project');
-  assert.deepEqual(definition.inputs, [
+  assert.deepEqual(definition.inputs.filter(({ group }) => group !== 'advanced'), [
     { name: 'project', type: 'project', required: true },
     { name: 'app-node', type: 'app-node', required: true },
     { name: 'app-name', type: 'string', required: true, default: 'Vaultwarden' },
     { name: 'hostname', type: 'hostname', required: true },
   ]);
-  assert.deepEqual(definition.apps, [{
+  assert.equal(definition.apps.length, 1);
+  const { settings, ...workload } = app;
+  assert.deepEqual(workload, {
     name: 'vaultwarden',
     displayName: 'app-name',
     node: 'app-node',
@@ -90,11 +101,46 @@ test('publishes the unreleased Vaultwarden deployment contract without resolving
     volumes: [{ name: 'vault-data', mountPath: '/data' }],
     domains: [{ name: 'public', scheme: 'https', hostname: 'hostname' }],
     readiness: { path: '/alive' },
-    settings: [
-      { name: 'DOMAIN', source: 'domain-https-origin', domain: 'public' },
-      { name: 'SIGNUPS_ALLOWED', source: 'fixed', value: false },
-    ],
-  }]);
+  });
+  assert.deepEqual(settings.find(({ name }) => name === 'DOMAIN'),
+    { name: 'DOMAIN', source: 'domain-https-origin', domain: 'public' });
+  assert.deepEqual(settings.find(({ name }) => name === 'SIGNUPS_ALLOWED'),
+    { name: 'SIGNUPS_ALLOWED', source: 'fixed', value: false });
+});
+
+test('declares encrypted SMTP with STARTTLS defaults and accepts implicit TLS on 465', (t) => {
+  const { templates, output } = setup(t);
+  const entry = join(templates, 'vaultwarden');
+  cpSync(new URL('../templates/vaultwarden/', import.meta.url), entry, { recursive: true });
+  const templatePath = join(entry, 'template.yaml');
+
+  function inspect(transport, port) {
+    succeeds(run('validate', '--templates', templates));
+    succeeds(run('generate', '--templates', templates, '--output', output));
+    const { definition } = JSON.parse(readFileSync(output)).templates.find(({ definition }) => definition.slug === 'vaultwarden');
+    const inputs = new Map(definition.inputs.map(({ name, ...input }) => [name, input]));
+    const bindings = definition.apps[0].settings.filter(({ name }) => name.startsWith('SMTP_'));
+    const smtp = Object.fromEntries(bindings.map(({ name, source, input }) => {
+      assert.equal(source, 'input');
+      return [name, inputs.get(input)];
+    }));
+    const settingInput = (name) => bindings.find((setting) => setting.name === name).input;
+    assert.deepEqual(smtp, {
+      SMTP_HOST: { type: 'hostname', required: true, group: 'advanced' },
+      SMTP_FROM: { type: 'email', required: true, group: 'advanced' },
+      SMTP_SECURITY: { type: 'enum', required: true, group: 'advanced', choices: ['starttls', 'force_tls'], default: transport },
+      SMTP_PORT: { type: 'port', required: true, group: 'advanced', default: port },
+      SMTP_USERNAME: { type: 'string', required: false, group: 'advanced', requiredWith: settingInput('SMTP_PASSWORD') },
+      SMTP_PASSWORD: { type: 'secret', required: false, group: 'advanced', requiredWith: settingInput('SMTP_USERNAME') },
+    });
+  }
+
+  inspect('starttls', 587);
+  const alternative = parse(readFileSync(templatePath, 'utf8'));
+  alternative.inputs.find(({ name }) => name === 'smtp-security').default = 'force_tls';
+  alternative.inputs.find(({ name }) => name === 'smtp-port').default = 465;
+  writeFileSync(templatePath, stringify(alternative));
+  inspect('force_tls', 465);
 });
 
 function rejectsBoth(templates, output, slug, field, good, secret) {
@@ -163,6 +209,15 @@ test('rejects Vaultwarden persistence, HTTPS and onboarding regressions', (t) =>
   const definition = parse(readFileSync(templatePath, 'utf8'));
   succeeds(run('generate', '--templates', templates, '--output', output));
   const good = readFileSync(output);
+  const marker = 'fixture-credential-never-echo';
+  const index = (name) => definition.apps[0].settings.findIndex((setting) => setting.name === name);
+  const admin = index('ADMIN_TOKEN');
+  const password = index('SMTP_PASSWORD');
+  const added = definition.apps[0].settings.length;
+  const input = (name) => definition.inputs.findIndex((input) => input.name === name);
+  const smtpPassword = input('smtp-password');
+  const smtpSecurity = input('smtp-security');
+  const smtpPort = input('smtp-port');
 
   for (const [field, change] of [
     ['apps.0.volumes', (app) => { delete app.volumes; }],
@@ -174,14 +229,43 @@ test('rejects Vaultwarden persistence, HTTPS and onboarding regressions', (t) =>
     ['apps.0.settings.SIGNUPS_DOMAINS_WHITELIST', (app) => {
       app.settings.push({ name: 'SIGNUPS_DOMAINS_WHITELIST', source: 'fixed', value: 'example.com' });
     }],
-    ['apps.0.settings.2.source', (app) => {
+    [`apps.0.settings.${added}.source`, (app) => {
       app.settings.push({ name: 'DISABLE_ADMIN_TOKEN', source: 'fixed', value: true });
     }],
+    ['apps.0.settings.ADMIN_TOKEN', (app) => { app.settings.splice(admin, 1); }],
+    [`apps.0.settings.${admin}.source`, (app) => {
+      app.settings[admin] = { name: 'ADMIN_TOKEN', source: 'fixed', value: `$argon2id$${marker}` };
+    }],
+    [`apps.0.settings.${admin}.value`, (app) => { app.settings[admin].value = marker; }],
+    ['apps.0.settings.ADMIN_TOKEN', (app) => {
+      app.settings[admin] = { name: 'ADMIN_TOKEN', source: 'input', input: 'smtp-password' };
+    }],
+    [`apps.0.settings.${admin}.generation.display`, (app) => { app.settings[admin].generation.display = marker; }],
+    [`apps.0.settings.${password}.source`, (app) => {
+      app.settings[password] = { name: 'SMTP_PASSWORD', source: 'fixed', value: marker };
+    }],
+    [`apps.0.settings.${password}.input`, (app) => { app.settings[password].input = 'not-declared'; }],
+    [`inputs.${smtpPassword}.default`, (_app, inputs) => {
+      delete inputs[smtpPassword].requiredWith;
+      delete inputs[input('smtp-username')].requiredWith;
+      inputs[smtpPassword].default = marker;
+    }],
+    ['apps.0.settings.SMTP_SECURITY', (_app, inputs) => {
+      inputs[smtpSecurity].choices.push('off');
+      inputs[smtpSecurity].default = 'off';
+    }],
+    [`apps.0.settings.${added}`, (app) => {
+      app.settings.push({ name: 'SMTP_ACCEPT_INVALID_CERTS', source: 'fixed', value: true });
+    }],
+    ['apps.0.settings.SMTP_PORT', (_app, inputs) => { inputs[smtpPort].default = 465; }],
+    [`inputs.${smtpPort}.default`, (_app, inputs) => { inputs[smtpPort].default = 65536; }],
+    ['apps.0.settings.SMTP_USERNAME', (_app, inputs) => { delete inputs[smtpPassword].requiredWith; }],
+    [`inputs.${smtpPassword}.requiredWith`, (_app, inputs) => { inputs[smtpPassword].requiredWith = 'not-declared'; }],
   ]) {
     const draft = structuredClone(definition);
-    change(draft.apps[0]);
+    change(draft.apps[0], draft.inputs);
     writeFileSync(templatePath, stringify(draft));
-    rejectsBoth(templates, output, 'vaultwarden', field, good);
+    rejectsBoth(templates, output, 'vaultwarden', field, good, marker);
   }
 });
 

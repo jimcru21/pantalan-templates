@@ -1,6 +1,6 @@
 schemaVersion: 1
 slug: vaultwarden
-revision: 1
+revision: 2
 applicationVersion: 1.38.0
 name: Vaultwarden
 category: Security
@@ -27,6 +27,35 @@ inputs:
   - name: hostname
     type: hostname
     required: true
+  - name: smtp-host
+    type: hostname
+    required: true
+    group: advanced
+  - name: smtp-from
+    type: email
+    required: true
+    group: advanced
+  - name: smtp-security
+    type: enum
+    required: true
+    group: advanced
+    choices: [starttls, force_tls]
+    default: starttls
+  - name: smtp-port
+    type: port
+    required: true
+    group: advanced
+    default: 587
+  - name: smtp-username
+    type: string
+    required: false
+    group: advanced
+    requiredWith: smtp-password
+  - name: smtp-password
+    type: secret
+    required: false
+    group: advanced
+    requiredWith: smtp-username
 project: project
 apps:
   - name: vaultwarden
@@ -51,3 +80,26 @@ apps:
       - name: SIGNUPS_ALLOWED
         source: fixed
         value: false
+      - name: ADMIN_TOKEN
+        source: local-random-argon2id-phc
+        generation:
+          randomBytes: 32
+          display: once
+      - name: SMTP_HOST
+        source: input
+        input: smtp-host
+      - name: SMTP_FROM
+        source: input
+        input: smtp-from
+      - name: SMTP_SECURITY
+        source: input
+        input: smtp-security
+      - name: SMTP_PORT
+        source: input
+        input: smtp-port
+      - name: SMTP_USERNAME
+        source: input
+        input: smtp-username
+      - name: SMTP_PASSWORD
+        source: input
+        input: smtp-password
