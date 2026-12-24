@@ -1,6 +1,6 @@
 # Pantalan Template Catalog
 
-A Template is a declarative blueprint for ordinary Pantalan resources. Building the Catalog does not deploy anything, resolve operator input, or generate credentials; a Catalog refresh never changes installed resources. This revision supports single-App Templates. No production Template is included yet.
+A Template is a declarative blueprint for ordinary Pantalan resources. Building the Catalog does not deploy anything, resolve operator input, or generate credentials; a Catalog refresh never changes installed resources. This revision supports single-App Templates. [Vaultwarden](templates/vaultwarden/guide.md) is the first Security Template, unreleased with public signup and the admin panel disabled.
 
 ## Contribute a Template
 
@@ -25,7 +25,12 @@ Use [the JSON Schema](schema/template-v1.schema.json) and the [isolated YAML fix
 - Give the Template a `slug`, `name`, `category`, and `description`, plus HTTPS `upstream.repository` and `upstream.documentation` links. Keep credentials and query strings out of links. Describe optional `capacity.guidance` with an HTTPS `capacity.source`; capacity is advisory, never an enforced limit.
 - Define exactly one `apps` entry with a stable `name` and an `image` pinned to a full release tag (e.g. `1.2.3` or `v1.2.3`) or a `sha256` digest. Use a digest to pin exact bytes; registry operators can move tags. Untagged Images and moving tags such as `latest` are rejected unless pinned by digest.
 - Reference `icon.svg` in `icon.file`. Set its SPDX `icon.license` and give its creator or source in `icon.attribution`. Use a static SVG with embedded paths or shapes; it cannot contain scripts, stylesheets or external references. Set `guide` to `guide.md`, with nonempty Markdown explaining operation. Consumers should render Markdown as untrusted content.
-- The schema is closed: environment variables, credentials, hooks, privileged mode, socket access, arbitrary mounts and other undeclared capabilities are not accepted. Never include a real credential in metadata, links or assets. Validation cannot recognize arbitrary secrets pasted into prose.
+- Declare operator `inputs` with a unique `name`, `type`, and a `required` flag. `string`, `integer`, `boolean`, and `enum` inputs may have an editable `default`; enums require `choices`. `secret`, `hostname`, `project`, and `app-node` inputs do not take defaults. A `secret` is a declaration, not a value.
+- Use `project` to reference a required Project input. An App can reference a required `string` input for `displayName` and a required `app-node` input for `node`. A Project groups resources; the App Node controls placement.
+- Set an App's internal `httpPort` before declaring `domains` or `readiness`. Each Domain has a unique name, a scheme (`http` or `https`) and a reference to a required `hostname` input. It serves the owning App. `readiness.path` declares an HTTP GET on the internal port; Pantalan does not execute this declared check today.
+- An App's `volumes` are App-owned, with unique names and absolute container `mountPath` values. They have no independent placement or host source. `storage: sqlite` declares an in-App SQLite backend, not a separate Database.
+- App `settings` are named environment bindings. `source: fixed` takes a scalar `value`, `source: input` takes an `input` name, and `source: domain-https-origin` takes the name of a serving HTTPS `domain` on that App (scheme and hostname, no path). Credential-named settings must use a `secret` input. Generation validates the declarations without resolving operator values.
+- The schema is closed: literal credentials, hooks, privileged mode, socket access, host mounts and other undeclared capabilities are not accepted. Never put a real credential in the Template; validation cannot recognize arbitrary secrets pasted into ordinary values or prose.
 
 The generated JSON contains `schemaVersion` and a slug-sorted `templates` array. Every entry contains the full YAML `definition`, `iconSvg`, and `guideMarkdown` inline; browsing doesn't require fetching per-Template files.
 

@@ -79,6 +79,115 @@ function readIcon(directory, file) {
   return svg;
 }
 
+function indexByName(items, field) {
+  const index = new Map();
+  for (const [i, item] of items.entries()) {
+    if (index.has(item.name)) throw new Error(`${field}.${i}.name: duplicate name`);
+    index.set(item.name, item);
+  }
+  return index;
+}
+
+function validateResources(definition) {
+  const inputs = indexByName(definition.inputs ?? [], 'inputs');
+  for (const [i, input] of (definition.inputs ?? []).entries()) {
+    if ((input.type === 'enum') !== Object.hasOwn(input, 'choices')) {
+      throw new Error(`inputs.${i}.choices: required for enum inputs and forbidden for other types`);
+    }
+    if (!Object.hasOwn(input, 'default')) continue;
+    const value = input.default;
+    const valid = input.type === 'enum' ? input.choices.includes(value)
+      : input.type === 'integer' ? Number.isSafeInteger(value)
+      : ['string', 'boolean'].includes(input.type) && typeof value === input.type;
+    if (!valid) throw new Error(`inputs.${i}.default: not permitted for this input type or outside its choices`);
+  }
+
+  function requiredInput(name, type, field) {
+    const input = inputs.get(name);
+    if (!input || input.type !== type || !input.required) {
+      throw new Error(`${field}: must reference a required ${type} input`);
+    }
+  }
+
+  if (definition.project) requiredInput(definition.project, 'project', 'project');
+  for (const [i, app] of definition.apps.entries()) {
+    const path = `apps.${i}`;
+    if (app.displayName) requiredInput(app.displayName, 'string', `${path}.displayName`);
+    if (app.node) requiredInput(app.node, 'app-node', `${path}.node`);
+    indexByName(app.volumes ?? [], `${path}.volumes`);
+    const mounts = new Set();
+    for (const [j, volume] of (app.volumes ?? []).entries()) {
+      if (mounts.has(volume.mountPath)) throw new Error(`${path}.volumes.${j}.mountPath: duplicate mount path`);
+      mounts.add(volume.mountPath);
+    }
+    const domains = indexByName(app.domains ?? [], `${path}.domains`);
+    if ((domains.size || app.readiness) && !app.httpPort) {
+      throw new Error(`${path}.httpPort: required when declaring serving Domains or HTTP readiness`);
+    }
+    for (const [j, domain] of (app.domains ?? []).entries()) {
+      requiredInput(domain.hostname, 'hostname', `${path}.domains.${j}.hostname`);
+    }
+
+    indexByName(app.settings ?? [], `${path}.settings`);
+    for (const [j, setting] of (app.settings ?? []).entries()) {
+      const field = `${path}.settings.${j}`;
+      const payload = { fixed: 'value', input: 'input', 'domain-https-origin': 'domain' }[setting.source];
+      for (const key of ['value', 'input', 'domain']) {
+        if (Object.hasOwn(setting, key) !== (key === payload)) {
+          throw new Error(`${field}.${key}: incompatible with the selected source`);
+        }
+      }
+
+      const secret = /(?:^|_)(?:PASSWORD|PASSWD|TOKEN|SECRET|KEY|CREDENTIALS?)$/u.test(setting.name);
+      if (secret && setting.source !== 'input') {
+        throw new Error(`${field}.source: credential settings must reference a secret input`);
+      }
+      if (setting.source === 'input') {
+        const input = inputs.get(setting.input);
+        if (!input || ['project', 'app-node'].includes(input.type) || (secret && input.type !== 'secret')) {
+          throw new Error(`${field}.input: must reference a compatible operator input`);
+        }
+      } else if (setting.source === 'domain-https-origin' && domains.get(setting.domain)?.scheme !== 'https') {
+        throw new Error(`${field}.domain: must reference a serving HTTPS Domain on this App`);
+      }
+    }
+  }
+}
+
+function validateVaultwarden(definition) {
+  const [app] = definition.apps;
+  if (!definition.project) throw new Error('project: Vaultwarden requires a selected Project');
+  const appName = definition.inputs?.find(({ name }) => name === app.displayName);
+  if (!appName?.default) throw new Error('apps.0.displayName: Vaultwarden requires an editable App name with a default');
+  if (!app.node) throw new Error('apps.0.node: Vaultwarden requires an explicit App Node');
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/u.test(definition.applicationVersion) ||
+      !app.image.startsWith(`vaultwarden/server:${definition.applicationVersion}@sha256:`)) {
+    throw new Error('apps.0.image: Vaultwarden requires a stable release tag matching applicationVersion and a digest');
+  }
+  if (app.httpPort !== 80) throw new Error('apps.0.httpPort: Vaultwarden requires internal HTTP port 80');
+  if (app.storage !== 'sqlite') throw new Error('apps.0.storage: Vaultwarden requires SQLite');
+  if (app.volumes?.length !== 1 || app.volumes[0].mountPath !== '/data') {
+    throw new Error('apps.0.volumes: Vaultwarden requires one App-owned Volume mounted at /data');
+  }
+  if (app.domains?.length !== 1 || app.domains[0].scheme !== 'https') {
+    throw new Error('apps.0.domains: Vaultwarden requires one serving HTTPS Domain');
+  }
+  if (app.readiness?.path !== '/alive') throw new Error('apps.0.readiness.path: expected /alive');
+  const settings = new Map((app.settings ?? []).map((setting) => [setting.name, setting]));
+  if (settings.get('DOMAIN')?.source !== 'domain-https-origin') {
+    throw new Error('apps.0.settings.DOMAIN: must derive from the serving HTTPS Domain');
+  }
+  if (settings.get('SIGNUPS_ALLOWED')?.value !== false) {
+    throw new Error('apps.0.settings.SIGNUPS_ALLOWED: must be fixed to false');
+  }
+  // Other settings could bypass signup restrictions, admin authentication or the data mount.
+  for (const [i, { name }] of (app.settings ?? []).entries()) {
+    if (name === 'DOMAIN' || name === 'SIGNUPS_ALLOWED') continue;
+    const field = ['SIGNUPS_DOMAINS_WHITELIST', 'ADMIN_TOKEN', 'DISABLE_ADMIN_TOKEN'].includes(name) ? name : i;
+    throw new Error(`apps.0.settings.${field}: not permitted in the unreleased Vaultwarden Template`);
+  }
+}
+
 function validateDefinition(definition) {
   if (!validate(definition)) {
     const { instancePath, keyword, params, message } = validate.errors[0];
@@ -106,6 +215,8 @@ function validateDefinition(definition) {
   ]) {
     if (link && !URL.canParse(link)) throw new Error(`${field}: expected a valid HTTPS URL`);
   }
+  validateResources(definition);
+  if (definition.slug === 'vaultwarden') validateVaultwarden(definition);
 }
 
 function inEntry(name, operation) {

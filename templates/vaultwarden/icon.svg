@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Vaultwarden: a lock inside a shield</title>
+  <path fill="#204a87" d="M32 3 57 13v17c0 14-10 24-25 31C17 54 7 44 7 30V13z"/>
+  <path fill="none" stroke="#fff" stroke-width="4" d="M25 29v-5a7 7 0 0 1 14 0v5"/>
+  <rect x="20" y="28" width="24" height="18" rx="3" fill="#fff"/>
+  <circle cx="32" cy="36" r="3" fill="#204a87"/>
+</svg>

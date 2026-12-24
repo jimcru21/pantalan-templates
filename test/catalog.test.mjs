@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parse, stringify } from 'yaml';
 
 const fixture = new URL('./fixtures/templates/', import.meta.url);
 const cwd = new URL('../', import.meta.url);
@@ -51,6 +52,137 @@ test('validates and generates a self-contained single-App Catalog', (t) => {
   });
   assert.equal(template.iconSvg, readFileSync(join(entry, 'icon.svg'), 'utf8'));
   assert.equal(template.guideMarkdown, readFileSync(join(entry, 'guide.md'), 'utf8'));
+});
+
+test('publishes the unreleased Vaultwarden deployment contract without resolving inputs', (t) => {
+  const { output } = setup(t);
+  succeeds(run('validate'));
+  succeeds(run('generate', '--output', output));
+  const { templates } = JSON.parse(readFileSync(output, 'utf8'));
+  const { definition, iconSvg, guideMarkdown } = templates.find(({ definition }) => definition.slug === 'vaultwarden') ?? {};
+  assert.ok(definition, 'Catalog must include Vaultwarden');
+  assert.equal(definition.name, 'Vaultwarden');
+  assert.equal(definition.category, 'Security');
+  assert.match(definition.description, /password manager/i);
+  assert.equal(definition.revision, 1);
+  assert.equal(definition.applicationVersion, '1.38.0');
+  assert.deepEqual(definition.icon, { file: 'icon.svg', license: 'MIT', attribution: 'Pantalan Templates contributors' });
+  assert.match(iconSvg, /<svg\b/);
+  assert.match(guideMarkdown, /persistence is not a backup/i);
+  assert.deepEqual(definition.upstream, {
+    repository: 'https://github.com/dani-garcia/vaultwarden',
+    documentation: 'https://github.com/dani-garcia/vaultwarden/wiki',
+  });
+  assert.deepEqual(definition.project, 'project');
+  assert.deepEqual(definition.inputs, [
+    { name: 'project', type: 'project', required: true },
+    { name: 'app-node', type: 'app-node', required: true },
+    { name: 'app-name', type: 'string', required: true, default: 'Vaultwarden' },
+    { name: 'hostname', type: 'hostname', required: true },
+  ]);
+  assert.deepEqual(definition.apps, [{
+    name: 'vaultwarden',
+    displayName: 'app-name',
+    node: 'app-node',
+    image: 'vaultwarden/server:1.38.0@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950',
+    httpPort: 80,
+    storage: 'sqlite',
+    volumes: [{ name: 'vault-data', mountPath: '/data' }],
+    domains: [{ name: 'public', scheme: 'https', hostname: 'hostname' }],
+    readiness: { path: '/alive' },
+    settings: [
+      { name: 'DOMAIN', source: 'domain-https-origin', domain: 'public' },
+      { name: 'SIGNUPS_ALLOWED', source: 'fixed', value: false },
+    ],
+  }]);
+});
+
+function rejectsBoth(templates, output, slug, field, good, secret) {
+  for (const [command, options] of [['validate', []], ['generate', ['--output', output]]]) {
+    const { status, stderr, stdout } = run(command, '--templates', templates, ...options);
+    assert.equal(status, 1, `${command} accepted ${slug}/${field}`);
+    assert.ok(stderr.startsWith(`${slug}/template.yaml: ${field}:`), stderr);
+    if (secret) assert.ok(!`${stdout}${stderr}`.includes(secret));
+    assert.deepEqual(readFileSync(output), good);
+  }
+}
+
+test('checks declared input types and setting sources without resolving operator values', (t) => {
+  const { templates, output, entry } = setup(t);
+  const templatePath = join(entry, 'template.yaml');
+  const definition = parse(readFileSync(templatePath, 'utf8'));
+  const [app] = definition.apps;
+  definition.inputs = [
+    { name: 'host', type: 'hostname', required: true },
+    { name: 'allow-signup', type: 'boolean', required: true, default: true },
+    { name: 'service-key', type: 'secret', required: false },
+    { name: 'theme', type: 'enum', required: false, choices: ['light', 'dark'], default: 'dark' },
+  ];
+  app.httpPort = 8080;
+  app.domains = [{ name: 'public', scheme: 'https', hostname: 'host' }];
+  app.settings = [
+    { name: 'PUBLIC_URL', source: 'domain-https-origin', domain: 'public' },
+    { name: 'SIGNUPS_ALLOWED', source: 'input', input: 'allow-signup' },
+    { name: 'SIGNUPS_DOMAINS_WHITELIST', source: 'fixed', value: 'example.com' },
+    { name: 'SERVICE_KEY', source: 'input', input: 'service-key' },
+    { name: 'THEME', source: 'input', input: 'theme' },
+  ];
+  writeFileSync(templatePath, stringify(definition));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const good = readFileSync(output);
+  assert.deepEqual(JSON.parse(good).templates[0].definition, definition);
+
+  const secret = 'fixture-credential-never-echo';
+  for (const [field, change] of [
+    ['inputs.1.default', ({ inputs }) => { inputs[1].default = 'true'; }],
+    ['inputs.2.default', ({ inputs }) => { inputs[2].default = secret; }],
+    ['inputs.3.default', ({ inputs }) => { inputs[3].default = 'neon'; }],
+    ['inputs.4.name', ({ inputs }) => inputs.push({ ...inputs[0] })],
+    ['project', (draft) => { draft.project = 'host'; }],
+    ['apps.0.domains.0.hostname', ({ apps }) => { apps[0].domains[0].hostname = 'unknown'; }],
+    ['apps.0.settings.0.domain', ({ apps }) => { apps[0].domains[0].scheme = 'http'; }],
+    ['apps.0.settings.0.domain', ({ apps }) => { apps[0].settings[0].domain = 'unknown'; }],
+    ['apps.0.settings.1.input', ({ apps }) => { apps[0].settings[1].input = 'unknown'; }],
+    ['apps.0.settings.2.input', ({ apps }) => { apps[0].settings[2].input = 'allow-signup'; }],
+    ['apps.0.settings.3.source', ({ apps }) => { apps[0].settings[3] = { name: 'SERVICE_KEY', source: 'generated', value: secret }; }],
+    ['apps.0.settings.3.source', ({ apps }) => { apps[0].settings[3] = { name: 'SERVICE_KEY', source: 'fixed', value: secret }; }],
+    ['apps.0.settings.3.input', ({ apps }) => { apps[0].settings[3].input = 'theme'; }],
+  ]) {
+    const draft = structuredClone(definition);
+    change(draft);
+    writeFileSync(templatePath, stringify(draft));
+    rejectsBoth(templates, output, 'notes', field, good, secret);
+  }
+});
+
+test('rejects Vaultwarden persistence, HTTPS and onboarding regressions', (t) => {
+  const { templates, output } = setup(t);
+  const entry = join(templates, 'vaultwarden');
+  cpSync(new URL('../templates/vaultwarden/', import.meta.url), entry, { recursive: true });
+  const templatePath = join(entry, 'template.yaml');
+  const definition = parse(readFileSync(templatePath, 'utf8'));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const good = readFileSync(output);
+
+  for (const [field, change] of [
+    ['apps.0.volumes', (app) => { delete app.volumes; }],
+    ['apps.0.volumes', (app) => { app.volumes[0].mountPath = '/tmp'; }],
+    ['apps.0.domains', (app) => { delete app.domains; app.settings.shift(); }],
+    ['apps.0.settings.0.domain', (app) => { app.domains[0].scheme = 'http'; }],
+    ['apps.0.readiness.path', (app) => { app.readiness.path = '/'; }],
+    ['apps.0.settings.SIGNUPS_ALLOWED', (app) => { app.settings[1].value = true; }],
+    ['apps.0.settings.SIGNUPS_DOMAINS_WHITELIST', (app) => {
+      app.settings.push({ name: 'SIGNUPS_DOMAINS_WHITELIST', source: 'fixed', value: 'example.com' });
+    }],
+    ['apps.0.settings.2.source', (app) => {
+      app.settings.push({ name: 'DISABLE_ADMIN_TOKEN', source: 'fixed', value: true });
+    }],
+  ]) {
+    const draft = structuredClone(definition);
+    change(draft.apps[0]);
+    writeFileSync(templatePath, stringify(draft));
+    rejectsBoth(templates, output, 'vaultwarden', field, good);
+  }
 });
 
 test('rejects unsafe or invalid entries without exposing credentials or replacing a good Catalog', (t) => {
