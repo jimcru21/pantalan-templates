@@ -7,14 +7,15 @@ import { test } from 'node:test';
 import { parse, stringify } from 'yaml';
 
 const fixture = new URL('./fixtures/templates/', import.meta.url);
+const multiResource = new URL('./fixtures/multi-resource/templates/', import.meta.url);
 const cwd = new URL('../', import.meta.url);
 
-function setup(t) {
+function setup(t, source = fixture) {
   const dir = mkdtempSync(join(tmpdir(), 'pantalan-catalog-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const templates = join(dir, 'templates');
   const output = join(dir, 'catalog.json');
-  cpSync(fixture, templates, { recursive: true });
+  cpSync(source, templates, { recursive: true });
   return { templates, output, entry: join(templates, 'notes') };
 }
 
@@ -27,6 +28,46 @@ function run(command, ...args) {
 function succeeds(result) {
   assert.equal(result.status, 0, result.stderr);
 }
+
+test('publishes separately placed Apps and Databases with App-owned Domains and Volumes', (t) => {
+  const { templates, output } = setup(t, multiResource);
+  succeeds(run('validate', '--templates', templates));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const [fixture] = JSON.parse(readFileSync(output, 'utf8')).templates;
+  const { project, inputs, apps, databases } = fixture.definition;
+  assert.equal(project, 'workspace');
+  assert.deepEqual(inputs.find(({ name }) => name === project), { name: 'workspace', type: 'project', required: true });
+  assert.deepEqual([...apps, ...databases].map(({ name, node }) => [name, node]), [
+    ['web', 'web-node'], ['worker', 'worker-node'], ['records', 'sql-node'], ['queue', 'cache-node'],
+  ]);
+  assert.deepEqual(inputs.filter(({ type }) => type === 'app-node').map(({ name, required }) => [name, required]), [
+    ['web-node', true], ['worker-node', true], ['sql-node', true], ['cache-node', true],
+  ]);
+  assert.deepEqual(databases.map(({ engine }) => engine), ['postgresql', 'redis']);
+  assert.deepEqual(apps.map(({ name, domains }) => [name, domains]), [
+    ['web', [
+      { name: 'public', scheme: 'https', hostname: 'public-host' },
+      { name: 'assets', scheme: 'https', hostname: 'assets-host' },
+    ]],
+    ['worker', [{ name: 'status', scheme: 'http', hostname: 'worker-host' }]],
+  ]);
+  assert.deepEqual(apps[0].volumes, [
+    { name: 'uploads', mountPath: '/srv/uploads' },
+    { name: 'exports', mountPath: '/srv/exports' },
+  ]);
+  assert.deepEqual(apps[0].settings, [
+    { name: 'WEB_ORIGIN', source: 'domain-https-origin', domain: 'public' },
+    { name: 'DATABASE_URL', source: 'input', input: 'sql-url' },
+  ]);
+  assert.equal(apps[1].volumes, undefined);
+});
+
+test('keeps test fixtures out of the default Catalog', (t) => {
+  const { output } = setup(t);
+  succeeds(run('generate', '--output', output));
+  const { templates } = JSON.parse(readFileSync(output, 'utf8'));
+  assert.deepEqual(templates.map(({ definition }) => definition.slug), ['vaultwarden']);
+});
 
 test('validates and generates a self-contained single-App Catalog', (t) => {
   const { templates, output, entry } = setup(t);
@@ -106,6 +147,55 @@ function rejectsBoth(templates, output, slug, field, good, secret) {
     assert.deepEqual(readFileSync(output), good);
   }
 }
+
+test('rejects invalid multi-resource blueprints without replacing the good Catalog', (t) => {
+  const { templates, output } = setup(t, multiResource);
+  const templatePath = join(templates, 'workbench', 'template.yaml');
+  const definition = parse(readFileSync(templatePath, 'utf8'));
+  succeeds(run('generate', '--templates', templates, '--output', output));
+  const good = readFileSync(output);
+
+  for (const [field, change] of [
+    ['apps.1.name', ({ apps }) => { apps[1].name = 'web'; }],
+    ['databases.1.name', ({ databases }) => { databases[1].name = 'records'; }],
+    ['databases.0.name', ({ databases }) => { databases[0].name = 'web'; }],
+    ['apps', (draft) => { draft.apps = []; }],
+    ['project', (draft) => { delete draft.project; }],
+    ['project', (draft) => { draft.project = 'missing'; }],
+    ['project', (draft) => { draft.project = { node: 'web-node' }; }],
+    ['apps.1.node', ({ apps }) => { delete apps[1].node; }],
+    ['databases.1.node', ({ databases }) => { delete databases[1].node; }],
+    ['apps.1.node', ({ apps }) => { apps[1].node = 'web-node'; }],
+    ['databases.0.node', ({ databases }) => { databases[0].node = 'worker-node'; }],
+    ['databases.1.node', ({ databases }) => { databases[1].node = 'sql-node'; }],
+    ['apps.1.node', ({ apps }) => { apps[1].node = 'missing'; }],
+    ['databases.0.node', ({ databases }) => { databases[0].node = 'workspace'; }],
+    ['databases.0.node', ({ inputs }) => { inputs[3].required = false; }],
+    ['databases.0.engine', ({ databases }) => { databases[0].engine = 'sqlite'; }],
+    ['databases.0.domains', ({ databases, apps }) => { databases[0].domains = structuredClone(apps[0].domains); }],
+    ['databases.0.project', ({ databases }) => { databases[0].project = 'other'; }],
+    ['apps.0.volumes.1.name', ({ apps }) => { apps[0].volumes[1].name = 'uploads'; }],
+    ['apps.0.volumes.1.mountPath', ({ apps }) => { apps[0].volumes[1].mountPath = '/srv/uploads'; }],
+    ['apps.0.volumes.0.node', ({ apps }) => { apps[0].volumes[0].node = 'worker-node'; }],
+    ['apps.0.domains.1.name', ({ apps }) => { apps[0].domains[1].name = 'public'; }],
+    ['apps.1.domains.0.hostname', ({ apps }) => { apps[1].domains[0].hostname = 'assets-host'; }],
+    ['apps.1.domains.0.hostname', ({ apps }) => { apps[1].domains[0].hostname = 'missing'; }],
+    ['apps.1.httpPort', ({ apps }) => { delete apps[1].httpPort; }],
+    ['apps.0.settings.0.domain', ({ apps }) => { apps[0].domains.shift(); }],
+    ['apps.0.settings.0.domain', ({ apps }) => {
+      apps[1].domains[0].scheme = 'https';
+      apps[0].settings[0].domain = 'status';
+    }],
+    ['apps.0.settings.1.input', ({ apps }) => { apps[0].settings[1].input = 'missing'; }],
+    ['apps.1.image', ({ apps }) => { apps[1].image = ':latest'; }],
+    ['links', (draft) => { draft.links = [{ from: 'web', to: 'records' }]; }],
+  ]) {
+    const draft = structuredClone(definition);
+    change(draft);
+    writeFileSync(templatePath, stringify(draft));
+    rejectsBoth(templates, output, 'workbench', field, good);
+  }
+});
 
 test('checks declared input types and setting sources without resolving operator values', (t) => {
   const { templates, output, entry } = setup(t);

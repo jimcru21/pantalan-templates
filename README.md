@@ -1,6 +1,6 @@
 # Pantalan Template Catalog
 
-A Template is a declarative blueprint for ordinary Pantalan resources. Building the Catalog does not deploy anything, resolve operator input, or generate credentials; a Catalog refresh never changes installed resources. This revision supports single-App Templates. [Vaultwarden](templates/vaultwarden/guide.md) is the first Security Template, unreleased with public signup and the admin panel disabled.
+A Template is a declarative blueprint for ordinary Pantalan resources. Building the Catalog does not deploy anything, resolve operator input, or generate credentials; a Catalog refresh never changes installed resources. [Vaultwarden](templates/vaultwarden/guide.md) is the first Security Template, unreleased with public signup and the admin panel disabled.
 
 ## Contribute a Template
 
@@ -11,8 +11,8 @@ A Template is a declarative blueprint for ordinary Pantalan resources. Building 
 For isolated input, pass `--templates <directory>` after `--` to either command. Generation also accepts `--output <file>` (its parent must exist). For example:
 
 ```sh
-npm run catalog:validate -- --templates test/fixtures/templates
-npm run catalog:generate -- --templates test/fixtures/templates --output /tmp/pantalan-catalog.json
+npm run catalog:validate -- --templates test/fixtures/multi-resource/templates
+npm run catalog:generate -- --templates test/fixtures/multi-resource/templates --output /tmp/pantalan-catalog.json
 npm run catalog:generate -- --check
 ```
 
@@ -20,17 +20,20 @@ Defaults are `templates/` and `catalog.json`, so test fixtures are not shipped. 
 
 ## Native YAML v1
 
-Use [the JSON Schema](schema/template-v1.schema.json) and the [isolated YAML fixture](test/fixtures/templates/notes/template.yaml) as references. Use plain YAML mappings, sequences and scalars, without custom tags, aliases or executable expressions.
+Use [the JSON Schema](schema/template-v1.schema.json) and the isolated [single-App](test/fixtures/templates/notes/template.yaml) and [multi-resource](test/fixtures/multi-resource/templates/workbench/template.yaml) YAML fixtures as references. Use plain YAML mappings, sequences and scalars, without custom tags, aliases or executable expressions.
 
 - Give the Template a `slug`, `name`, `category`, and `description`, plus HTTPS `upstream.repository` and `upstream.documentation` links. Keep credentials and query strings out of links. Describe optional `capacity.guidance` with an HTTPS `capacity.source`; capacity is advisory, never an enforced limit.
-- Define exactly one `apps` entry with a stable `name` and an `image` pinned to a full release tag (e.g. `1.2.3` or `v1.2.3`) or a `sha256` digest. Use a digest to pin exact bytes; registry operators can move tags. Untagged Images and moving tags such as `latest` are rejected unless pinned by digest.
+- Define one or more `apps` with a stable `name` and an `image` pinned to a full release tag (e.g. `1.2.3` or `v1.2.3`) or a `sha256` digest. Use a digest to pin exact bytes; registry operators can move tags. Untagged Images and moving tags such as `latest` are rejected unless pinned by digest.
+- Optionally declare `databases`. Each has a stable `name`, a native Pantalan `engine` (`postgresql`, `mariadb`, or `redis`), and its own `node`. Names are unique across Apps and Databases in the Template. Databases have no public Domains or App-owned Volumes. Database versions, sizing and credentials are not declared by this format.
 - Reference `icon.svg` in `icon.file`. Set its SPDX `icon.license` and give its creator or source in `icon.attribution`. Use a static SVG with embedded paths or shapes; it cannot contain scripts, stylesheets or external references. Set `guide` to `guide.md`, with nonempty Markdown explaining operation. Consumers should render Markdown as untrusted content.
 - Declare operator `inputs` with a unique `name`, `type`, and a `required` flag. `string`, `integer`, `boolean`, and `enum` inputs may have an editable `default`; enums require `choices`. `secret`, `hostname`, `project`, and `app-node` inputs do not take defaults. A `secret` is a declaration, not a value.
-- Use `project` to reference a required Project input. An App can reference a required `string` input for `displayName` and a required `app-node` input for `node`. A Project groups resources; the App Node controls placement.
-- Set an App's internal `httpPort` before declaring `domains` or `readiness`. Each Domain has a unique name, a scheme (`http` or `https`) and a reference to a required `hostname` input. It serves the owning App. `readiness.path` declares an HTTP GET on the internal port; Pantalan does not execute this declared check today.
-- An App's `volumes` are App-owned, with unique names and absolute container `mountPath` values. They have no independent placement or host source. `storage: sqlite` declares an in-App SQLite backend, not a separate Database.
+- A Template with multiple workloads must reference one required `project` input and a different required `app-node` input at each App's and Database's `node`. Separate inputs let the operator select the same or different App Nodes; there is no Project-level placement or default. A single-App Template with no Database can omit these declarations. An App can reference a required `string` input for `displayName`.
+- Set an App's internal `httpPort` before declaring `domains` or `readiness`. A Domain serves the App that declares it. Its name must be unique within that App, and it needs a scheme (`http` or `https`) and its own required `hostname` input. `readiness.path` declares an HTTP GET on the internal port; Pantalan does not execute this declared check today.
+- An App's `volumes` have names and absolute container `mountPath` values, both unique within that App. Volumes stay with their owning App and have no independent placement or host source. `storage: sqlite` declares an in-App SQLite backend, not a separate Database.
 - App `settings` are named environment bindings. `source: fixed` takes a scalar `value`, `source: input` takes an `input` name, and `source: domain-https-origin` takes the name of a serving HTTPS `domain` on that App (scheme and hostname, no path). Credential-named settings must use a `secret` input. Generation validates the declarations without resolving operator values.
 - The schema is closed: literal credentials, hooks, privileged mode, socket access, host mounts and other undeclared capabilities are not accepted. Never put a real credential in the Template; validation cannot recognize arbitrary secrets pasted into ordinary values or prose.
+
+The selected Project scopes private access even when workloads use different App Nodes ([Pantalan ADR 0023](https://github.com/jimcru21/pantalan/blob/main/docs/adr/0023-apps-and-databases-choose-their-app-node.md)). Supply private connection settings using the same Project's Internal names, without exposing Databases publicly or embedding credentials. Pantalan infers Links from the App's environment; the Template never declares them ([ADR 0007](https://github.com/jimcru21/pantalan/blob/main/docs/adr/0007-links-are-worked-out-from-env-vars.md)). The Catalog validates declarations, not the values the operator will later choose.
 
 The generated JSON contains `schemaVersion` and a slug-sorted `templates` array. Every entry contains the full YAML `definition`, `iconSvg`, and `guideMarkdown` inline; browsing doesn't require fetching per-Template files.
 

@@ -12,8 +12,9 @@ const validate = new Ajv().compile(schema);
 const slugPattern = new RegExp(schema.$defs.slug.pattern, 'u');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const forbiddenFields = new Set([
-  'capabilities', 'command', 'dockerSocket', 'entrypoint', 'env', 'environment',
-  'exec', 'hooks', 'hostMounts', 'mounts', 'password', 'privileged', 'secrets', 'token',
+  'capabilities', 'command', 'dockerSocket', 'domains', 'entrypoint', 'env', 'environment',
+  'exec', 'hooks', 'hostMounts', 'links', 'mounts', 'node', 'password', 'privileged', 'project',
+  'secrets', 'token', 'volumes',
 ]);
 const svgNamespace = 'http://www.w3.org/2000/svg';
 const svgShapes = new Set('path rect circle ellipse line polyline polygon'.split(' '));
@@ -79,8 +80,7 @@ function readIcon(directory, file) {
   return svg;
 }
 
-function indexByName(items, field) {
-  const index = new Map();
+function indexByName(items, field, index = new Map()) {
   for (const [i, item] of items.entries()) {
     if (index.has(item.name)) throw new Error(`${field}.${i}.name: duplicate name`);
     index.set(item.name, item);
@@ -109,11 +109,24 @@ function validateResources(definition) {
     }
   }
 
-  if (definition.project) requiredInput(definition.project, 'project', 'project');
+  const databases = definition.databases ?? [];
+  const workloads = indexByName(definition.apps, 'apps');
+  indexByName(databases, 'databases', workloads);
+  const multiple = workloads.size > 1;
+  if (multiple || definition.project) requiredInput(definition.project, 'project', 'project');
+
+  const placements = new Set();
+  function placement(node, field) {
+    requiredInput(node, 'app-node', field);
+    if (placements.has(node)) throw new Error(`${field}: each workload needs its own App Node input`);
+    placements.add(node);
+  }
+
+  const hostnames = new Set();
   for (const [i, app] of definition.apps.entries()) {
     const path = `apps.${i}`;
     if (app.displayName) requiredInput(app.displayName, 'string', `${path}.displayName`);
-    if (app.node) requiredInput(app.node, 'app-node', `${path}.node`);
+    if (multiple || app.node) placement(app.node, `${path}.node`);
     indexByName(app.volumes ?? [], `${path}.volumes`);
     const mounts = new Set();
     for (const [j, volume] of (app.volumes ?? []).entries()) {
@@ -125,7 +138,10 @@ function validateResources(definition) {
       throw new Error(`${path}.httpPort: required when declaring serving Domains or HTTP readiness`);
     }
     for (const [j, domain] of (app.domains ?? []).entries()) {
-      requiredInput(domain.hostname, 'hostname', `${path}.domains.${j}.hostname`);
+      const field = `${path}.domains.${j}.hostname`;
+      requiredInput(domain.hostname, 'hostname', field);
+      if (hostnames.has(domain.hostname)) throw new Error(`${field}: each Domain needs its own hostname input`);
+      hostnames.add(domain.hostname);
     }
 
     indexByName(app.settings ?? [], `${path}.settings`);
@@ -152,6 +168,7 @@ function validateResources(definition) {
       }
     }
   }
+  for (const [i, database] of databases.entries()) placement(database.node, `databases.${i}.node`);
 }
 
 function validateVaultwarden(definition) {
@@ -202,7 +219,7 @@ function validateDefinition(definition) {
       detail = 'field or capability is not supported';
     } else if (instancePath === '/schemaVersion') {
       detail = 'expected supported schema version 1';
-    } else if (instancePath === '/apps/0/image') {
+    } else if (/^\/apps\/\d+\/image$/u.test(instancePath)) {
       detail = 'expected an Image pinned by a full release tag or sha256 digest';
     }
     throw new Error(`${fields.join('.') || 'definition'}: ${detail}`);
@@ -216,7 +233,11 @@ function validateDefinition(definition) {
     if (link && !URL.canParse(link)) throw new Error(`${field}: expected a valid HTTPS URL`);
   }
   validateResources(definition);
-  if (definition.slug === 'vaultwarden') validateVaultwarden(definition);
+  if (definition.slug === 'vaultwarden') {
+    if (definition.apps.length !== 1) throw new Error('apps: Vaultwarden requires exactly one App');
+    if (definition.databases?.length) throw new Error('databases: Vaultwarden uses SQLite, not a separate Database');
+    validateVaultwarden(definition);
+  }
 }
 
 function inEntry(name, operation) {
