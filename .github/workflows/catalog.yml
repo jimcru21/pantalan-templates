@@ -1,0 +1,22 @@
+name: Catalog
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run catalog:validate
+      - run: npm run catalog:generate -- --check
+      - run: npm test

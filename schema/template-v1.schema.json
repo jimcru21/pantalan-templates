@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pantalan Template v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "slug", "revision", "applicationVersion", "name", "category", "description", "icon", "guide", "upstream", "apps"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "slug": { "$ref": "#/$defs/slug" },
+    "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "applicationVersion": { "$ref": "#/$defs/text" },
+    "name": { "$ref": "#/$defs/text" },
+    "category": { "$ref": "#/$defs/text" },
+    "description": { "$ref": "#/$defs/text" },
+    "icon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "license", "attribution"],
+      "properties": {
+        "file": { "const": "icon.svg" },
+        "license": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]*$" },
+        "attribution": { "$ref": "#/$defs/text" }
+      }
+    },
+    "guide": { "const": "guide.md" },
+    "upstream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "documentation"],
+      "properties": {
+        "repository": { "$ref": "#/$defs/url" },
+        "documentation": { "$ref": "#/$defs/url" }
+      }
+    },
+    "capacity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["guidance", "source"],
+      "properties": {
+        "guidance": { "$ref": "#/$defs/text" },
+        "source": { "$ref": "#/$defs/url" }
+      }
+    },
+    "apps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": { "$ref": "#/$defs/app" }
+    }
+  },
+  "$defs": {
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "image"],
+      "properties": {
+        "name": { "$ref": "#/$defs/slug" },
+        "image": {
+          "type": "string",
+          "pattern": "^(?:[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/)?(?:[a-z0-9]+(?:[._-]+[a-z0-9]+)*/)*[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?::v?[0-9]+\\.[0-9]+\\.[0-9]+(?:[-.][A-Za-z0-9][A-Za-z0-9._-]*)?|(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64})$"
+        }
+      }
+    },
+    "slug": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+    "text": { "type": "string", "pattern": "\\S" },
+    "url": { "type": "string", "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:[\\/#][^\\s?\\\\]*)?$" }
+  }
+}
