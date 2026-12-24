@@ -1,0 +1,26 @@
+schemaVersion: 1
+slug: notes
+revision: 2
+applicationVersion: 1.2.3
+name: Notes
+category: Productivity
+description: A single App for taking notes.
+icon:
+  file: icon.svg
+  license: MIT
+  attribution: Pantalan Templates contributors
+guide: guide.md
+upstream:
+  repository: https://example.com/notes/source
+  documentation: https://example.com/notes/docs
+capacity:
+  guidance: Start with 256 MiB of memory.
+  source: https://example.com/notes/requirements
+project: workspace
+inputs:
+  - { name: workspace, type: project, required: true }
+  - { name: notes-node, type: app-node, required: true }
+apps:
+  - name: notes
+    image: example/notes:1.2.3
+    node: notes-node

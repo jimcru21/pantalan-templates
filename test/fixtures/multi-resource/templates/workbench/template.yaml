@@ -1,0 +1,62 @@
+schemaVersion: 1
+slug: workbench
+revision: 2
+applicationVersion: 1.2.3
+name: Workbench
+category: Productivity
+description: Isolated fixture for a Project with a web App, worker and two Databases.
+icon:
+  file: icon.svg
+  license: MIT
+  attribution: Pantalan Templates contributors
+guide: guide.md
+upstream:
+  repository: https://example.com/workbench/source
+  documentation: https://example.com/workbench/docs
+project: workspace
+inputs:
+  - { name: workspace, type: project, required: true }
+  - { name: web-node, type: app-node, required: true }
+  - { name: worker-node, type: app-node, required: true }
+  - { name: sql-node, type: app-node, required: true }
+  - { name: cache-node, type: app-node, required: true }
+  - { name: public-host, type: hostname, required: true }
+  - { name: assets-host, type: hostname, required: true }
+  - { name: worker-host, type: hostname, required: true }
+  - { name: sql-url, type: secret, required: true }
+  - { name: records-password, type: secret, required: true }
+  - { name: queue-password, type: secret, required: true }
+apps:
+  - name: web
+    image: example/workbench:1.2.3
+    node: web-node
+    httpPort: 8080
+    volumes:
+      - { name: uploads, mountPath: /srv/uploads }
+      - { name: exports, mountPath: /srv/exports }
+    domains:
+      - { name: public, scheme: https, hostname: public-host }
+      - { name: assets, scheme: https, hostname: assets-host }
+    settings:
+      - { name: WEB_ORIGIN, source: domain-https-origin, domain: public }
+      - { name: DATABASE_URL, source: input, input: sql-url }
+  - name: worker
+    image: example/workbench-worker:1.2.3
+    node: worker-node
+    httpPort: 9000
+    domains:
+      - { name: status, scheme: http, hostname: worker-host }
+databases:
+  - name: records
+    engine: postgresql
+    node: sql-node
+    version: '17'
+    username: workbench
+    databaseName: records
+    passwordInput: records-password
+  - name: queue
+    engine: redis
+    node: cache-node
+    version: '8.4'
+    persistence: false
+    passwordInput: queue-password

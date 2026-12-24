@@ -1,0 +1,23 @@
+schemaVersion: 1
+slug: rehearsal
+revision: 1
+applicationVersion: 1.2.3
+name: Release rehearsal
+category: Utilities
+description: An isolated Template for rehearsing Catalog releases.
+icon:
+  file: icon.svg
+  license: MIT
+  attribution: Pantalan Templates contributors
+guide: guide.md
+upstream:
+  repository: https://example.com/rehearsal/source
+  documentation: https://example.com/rehearsal/docs
+project: workspace
+inputs:
+  - { name: workspace, type: project, required: true }
+  - { name: rehearsal-node, type: app-node, required: true }
+apps:
+  - name: rehearsal
+    image: example/rehearsal:1.2.3
+    node: rehearsal-node
